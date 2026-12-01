@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import {
@@ -14,7 +14,6 @@ import {
 import { Doughnut, Line } from "react-chartjs-2";
 import {
   BellRing,
-  Check,
   CreditCard,
   FilePlus2,
   PencilLine,
@@ -22,8 +21,6 @@ import {
   RefreshCcw,
   Send,
   Trash2,
-  Upload,
-  Wrench,
   X,
 } from "lucide-react";
 
@@ -31,6 +28,7 @@ import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { z } from "zod";
 import { PageHeader } from "@/components/shared/page-header";
+import { Pagination, usePagination } from "@/components/shared/pagination";
 import { StatCard } from "@/components/shared/stat-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,7 +37,11 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useAuth } from "@/features/auth/auth-context";
-import { StallApplicationForm } from "@/features/applications/stall-application-form";
+import {
+  defaultApplicationValues,
+  StallApplicationForm,
+  type ApplicationValues,
+} from "@/features/applications/stall-application-form";
 import {
   formatCurrency,
   useVendorWorkspace,
@@ -80,14 +82,15 @@ const passwordChangeSchema = z
     path: ["confirmPassword"],
   });
 
-const documentSchema = z.object({
-  document: z.string().min(2, "Document name is required."),
-  expiry: z.string().min(1, "Expiry date is required."),
-  remarks: z.string().min(4, "Add a short note for this upload."),
-});
-
 const ACCEPTED_DOC_TYPES = ".pdf,.jpg,.jpeg,.png,.webp";
 const MAX_FILE_SIZE_MB = 10;
+const REQUIRED_DOC_TYPES = [
+  "Barangay Clearance",
+  "Police Clearance",
+  "Health Clearance",
+  "DTI Registration",
+  "Business Permit",
+];
 
 const paymentSchema = z.object({
   amount: z
@@ -96,6 +99,7 @@ const paymentSchema = z.object({
     .refine((value) => Number(value) > 0, "Enter a payment amount."),
   method: z.string().min(2, "Payment method is required."),
   reference: z.string().optional(),
+  advanceMonths: z.string().min(1),
 });
 
 const supportRequestSchema = z.object({
@@ -106,7 +110,6 @@ const supportRequestSchema = z.object({
 type ProfileValues = z.infer<typeof profileSchema>;
 type EmailChangeValues = z.infer<typeof emailChangeSchema>;
 type PasswordChangeValues = z.infer<typeof passwordChangeSchema>;
-type DocumentValues = z.infer<typeof documentSchema>;
 type PaymentValues = z.infer<typeof paymentSchema>;
 type SupportRequestValues = z.infer<typeof supportRequestSchema>;
 
@@ -148,22 +151,18 @@ export function VendorDashboardPage() {
             <FilePlus2 className="mr-2 h-4 w-4" />
             Applications
           </Button>
-          <Button onClick={() => navigate("/vendor/stall")} variant="outline">
-            <Wrench className="mr-2 h-4 w-4" />
-            Stall Support
-          </Button>
         </div>
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-2">
         <Card className="border-l-4 border-l-[#00966f]">
           <CardHeader>
-            <CardTitle className="text-sm uppercase tracking-wide text-slate-500">Stall Details</CardTitle>
+            <CardTitle className="text-sm uppercase tracking-wide text-slate-500">Assigned Stall</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
-            <PlainInfo label="Stall Number" value={stall.stall} valueClassName="text-2xl text-[#00966f]" />
+          <CardContent className="grid gap-4 md:grid-cols-4">
+            <PlainInfo label="Stall" value={stall.stall} />
             <PlainInfo label="Stall Type" value={stall.type} />
-            <PlainInfo label="Monthly Rent" value={stall.rate} />
+            <PlainInfo label="Monthly Rate" value={stall.rate} />
+            <PlainInfo label="Lease End" value={stall.leaseEnd} />
           </CardContent>
         </Card>
 
@@ -185,17 +184,6 @@ export function VendorDashboardPage() {
             <PlainInfo label="Next Due Date" value={nextDueBilling?.dueDate ?? "-"} />
           </CardContent>
         </Card>
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-lg uppercase tracking-wide text-[#00966f]">Lease Information</CardTitle>
-        </CardHeader>
-        <CardContent className="grid gap-6 md:grid-cols-2">
-          <PlainInfo label="Lease Start Date" value={stall.leaseStart} />
-          <PlainInfo label="Lease End Date" value={stall.leaseEnd} />
-        </CardContent>
-      </Card>
 
       <Card>
         <CardHeader>
@@ -228,7 +216,7 @@ export function VendorDashboardPage() {
 
 export function VendorProfilePage() {
   const { changeEmail, changePassword, user } = useAuth();
-  const { applications, documents, saveProfile, stall } = useVendorWorkspace();
+  const { applications, documents, saveProfile } = useVendorWorkspace();
 
   const form = useForm<ProfileValues>({
     resolver: zodResolver(profileSchema),
@@ -363,7 +351,6 @@ export function VendorProfilePage() {
           </CardHeader>
           <CardContent className="grid gap-4">
             <InfoItem label="Business" value={user?.businessName ?? "-"} />
-            <InfoItem label="Assigned stall" value={stall.stall} />
             <InfoItem label="Applications on file" value={`${applications.length}`} />
             <InfoItem
               label="Verified documents"
@@ -380,80 +367,38 @@ export function VendorApplicationsPage() {
   const { applications, deleteApplication, saveApplication, submitApplication, documents, saveDocument, deleteDocument } = useVendorWorkspace();
   const [selectedApplicationId, setSelectedApplicationId] = useState<string | null>(null);
   const [isApplicationModalOpen, setIsApplicationModalOpen] = useState(false);
+  const [applicationDraftValues, setApplicationDraftValues] = useState<ApplicationValues>(defaultApplicationValues);
 
-  // Document sub-form state (lives inside the application modal)
-  const [editingDocId, setEditingDocId] = useState<string | null>(null);
-  const [showDocForm, setShowDocForm] = useState(false);
-  const [docFile, setDocFile] = useState<File | null>(null);
-  const docFileInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingDoc, setUploadingDoc] = useState<string | null>(null);
 
-  const editingDoc = documents.find((d) => d.id === editingDocId) ?? null;
-
-  const docForm = useForm<DocumentValues>({
-    resolver: zodResolver(documentSchema),
-    defaultValues: { document: "Barangay Clearance", expiry: "", remarks: "" },
-  });
-
-  useEffect(() => {
-    docForm.reset({
-      document: editingDoc?.document ?? "Barangay Clearance",
-      expiry: editingDoc ? formatDateInputValue(editingDoc.expiry) : "",
-      remarks: editingDoc?.remarks ?? "",
-    });
-    setDocFile(null);
-    if (docFileInputRef.current) docFileInputRef.current.value = "";
-  }, [editingDoc, docForm]);
-
-  const openDocForm = (id?: string) => {
-    setEditingDocId(id ?? null);
-    setShowDocForm(true);
-  };
-
-  const closeDocForm = () => {
-    setShowDocForm(false);
-    setEditingDocId(null);
-    setDocFile(null);
-    if (docFileInputRef.current) docFileInputRef.current.value = "";
-  };
-
-  const onDocSubmit = docForm.handleSubmit(async (values) => {
-    if (!editingDocId && !docFile) {
-      docForm.setError("document", { type: "manual", message: "Please attach a file for the new document." });
-      return;
-    }
-    if (docFile && docFile.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
+  const handleDocFileChange = async (docType: string, file: File | null) => {
+    if (!file) return;
+    if (file.size > MAX_FILE_SIZE_MB * 1024 * 1024) {
       toast.error(`File must be under ${MAX_FILE_SIZE_MB} MB.`);
       return;
     }
-    if (!editingDocId && !selectedApplicationId) {
-      toast.error("Save the application as a draft first before uploading documents.");
-      return;
-    }
+    setUploadingDoc(docType);
     try {
-      const result = await saveDocument(
-        {
-          document: values.document,
-          expiry: formatDateLabel(values.expiry),
-          remarks: values.remarks,
-          file: docFile,
-          applicationId: selectedApplicationId ?? undefined,
-        },
-        editingDocId ?? undefined,
-      );
-      closeDocForm();
-      if (result.fileUploadWarning) {
-        toast.warning("Document saved, but the file could not be uploaded. Please try attaching the file again.");
-      } else {
-        toast.success(editingDocId ? "Document updated." : "Document uploaded.");
+      let applicationId = selectedApplicationId;
+      if (!applicationId) {
+        applicationId = await saveApplication(applicationDraftValues);
+        setSelectedApplicationId(applicationId);
       }
+      const existing = applicationDocuments.find((d) => d.document === docType);
+      await saveDocument(
+        { document: docType, expiry: "", remarks: "", file, applicationId: applicationId ?? undefined },
+        existing?.id ?? undefined,
+      );
+      toast.success(`${docType} uploaded.`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save document. Please try again.");
+      toast.error(err instanceof Error ? err.message : "Failed to upload document. Please try again.");
+    } finally {
+      setUploadingDoc(null);
     }
-  });
+  };
 
   const removeDocument = (documentId: string) => {
     deleteDocument(documentId);
-    if (editingDocId === documentId) closeDocForm();
     toast.success("Document removed.");
   };
 
@@ -477,15 +422,12 @@ export function VendorApplicationsPage() {
 
   const openNewApplicationModal = () => {
     setSelectedApplicationId(null);
-    setShowDocForm(false);
-    setEditingDocId(null);
+    setApplicationDraftValues(defaultApplicationValues);
     setIsApplicationModalOpen(true);
   };
 
   const openApplicationModal = (applicationId: string) => {
     setSelectedApplicationId(applicationId);
-    setShowDocForm(false);
-    setEditingDocId(null);
     setIsApplicationModalOpen(true);
   };
 
@@ -578,9 +520,10 @@ export function VendorApplicationsPage() {
             description={
               selectedApplication
                 ? "Update the selected application, save revisions, or submit it for administrator review."
-                : "Prepare a new stall request. Drafts stay editable until you submit them."
+                : "Prepare a new stall request. Documents can be uploaded and the draft will be saved automatically if needed."
             }
             initialValues={selectedApplication ?? undefined}
+            onValuesChange={setApplicationDraftValues}
             onDelete={
               selectedApplication && canDeleteApplication(selectedApplication.status)
                 ? handleDeleteApplication
@@ -596,169 +539,57 @@ export function VendorApplicationsPage() {
           {/* ── Required documents ── */}
           <Card>
             <CardHeader>
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <CardTitle>Required documents</CardTitle>
-                  <CardDescription className="mt-1">
-                    {!selectedApplicationId
-                      ? "Save the application as a draft first to enable document uploads."
-                      : applicationDocuments.length > 0
-                        ? `Upload compliance files needed to process this application. ${verifiedDocs} of ${applicationDocuments.length} verified.`
-                        : "Upload compliance files needed to process this application. No documents uploaded yet."}
-                  </CardDescription>
-                </div>
-                <Button
-                  disabled={!selectedApplicationId}
-                  onClick={() => openDocForm()}
-                  size="sm"
-                  title={!selectedApplicationId ? "Save a draft first to unlock document uploads" : undefined}
-                  variant="secondary"
-                >
-                  <Upload className="mr-2 h-3 w-3" />Add document
-                </Button>
-              </div>
+              <CardTitle>Required documents</CardTitle>
+              <CardDescription className="mt-1">
+                Upload compliance files for this application. Each document can be replaced at any time.
+              </CardDescription>
             </CardHeader>
-            <CardContent className="space-y-4">
-              {/* Inline upload / edit form */}
-              {showDocForm ? (
-                <div className="rounded-xl border border-border bg-muted/20 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <p className="text-sm font-semibold text-foreground">
-                      {editingDocId ? "Edit document" : "Upload document"}
-                    </p>
-                    <button
-                      aria-label="Close form"
-                      className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:text-foreground"
-                      onClick={closeDocForm}
-                      type="button"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                  <form className="space-y-3" onSubmit={onDocSubmit}>
-                    <FieldGroup label="Document type">
-                      <Select {...docForm.register("document")}>
-                        <option>Barangay Clearance</option>
-                        <option>Police Clearance</option>
-                        <option>Health Clearance</option>
-                        <option>DTI Registration</option>
-                        <option>Business Permit</option>
-                      </Select>
-                      <FieldError message={docForm.formState.errors.document?.message} />
-                    </FieldGroup>
-
-                    {/* File attachment */}
-                    <FieldGroup label={editingDocId ? "Replace file (optional)" : "Attach file *"}>
-                      <input
-                        accept={ACCEPTED_DOC_TYPES}
-                        className="block w-full cursor-pointer rounded-lg border border-border bg-background px-3 py-2 text-sm text-muted-foreground file:mr-3 file:cursor-pointer file:rounded-full file:border-0 file:bg-primary file:px-4 file:py-1.5 file:text-xs file:font-semibold file:text-primary-foreground hover:file:bg-primary/90"
-                        onChange={(e) => setDocFile(e.target.files?.[0] ?? null)}
-                        ref={docFileInputRef}
-                        type="file"
-                      />
-                      {docFile ? (
-                        <p className="text-xs text-muted-foreground">
-                          Selected: <span className="font-medium text-foreground">{docFile.name}</span> ({(docFile.size / 1024).toFixed(0)} KB)
-                        </p>
-                      ) : editingDoc?.fileUrl ? (
-                        <p className="text-xs text-muted-foreground">
-                          Current file attached — upload a new one to replace it.
-                        </p>
-                      ) : null}
-                    </FieldGroup>
-
-                    <div className="grid gap-3 md:grid-cols-2">
-                      <FieldGroup label="Expiry date">
-                        <Input type="date" {...docForm.register("expiry")} />
-                        <FieldError message={docForm.formState.errors.expiry?.message} />
-                      </FieldGroup>
-                      <FieldGroup label="Remarks">
-                        <Input placeholder="Brief note about this upload" {...docForm.register("remarks")} />
-                        <FieldError message={docForm.formState.errors.remarks?.message} />
-                      </FieldGroup>
+            <CardContent className="space-y-3">
+              {REQUIRED_DOC_TYPES.map((docType) => {
+                const uploaded = applicationDocuments.find((d) => d.document === docType);
+                const isUploading = uploadingDoc === docType;
+                return (
+                  <div className="flex items-center justify-between gap-4 rounded-lg border border-border bg-muted/20 px-4 py-3" key={docType}>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium text-foreground">{docType}</p>
+                      {uploaded ? (
+                        <div className="mt-1 flex items-center gap-2">
+                          <StatusBadge status={uploaded.status} />
+                          {uploaded.fileUrl ? (
+                            <a
+                              className="text-xs text-primary underline-offset-4 hover:underline"
+                              href={uploaded.fileUrl}
+                              rel="noopener noreferrer"
+                              target="_blank"
+                            >
+                              View file
+                            </a>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <p className="mt-0.5 text-xs text-muted-foreground">No file uploaded yet</p>
+                      )}
                     </div>
-                    <div className="flex gap-2">
-                      <Button disabled={docForm.formState.isSubmitting} size="sm" type="submit">
-                        {editingDocId ? "Save changes" : "Upload document"}
-                      </Button>
-                      {editingDocId ? (
-                        <Button
-                          onClick={() => removeDocument(editingDocId)}
-                          size="sm"
-                          type="button"
-                          variant="destructive"
-                        >
-                          <Trash2 className="mr-2 h-3 w-3" />Delete
+                    <div className="flex shrink-0 items-center gap-2">
+                      <label className={`cursor-pointer rounded-full border-0 bg-primary px-4 py-1.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90 ${isUploading ? "opacity-60 pointer-events-none" : ""}`}>
+                        {isUploading ? "Uploading…" : uploaded ? "Replace" : "Choose File"}
+                        <input
+                          accept={ACCEPTED_DOC_TYPES}
+                          className="sr-only"
+                          disabled={isUploading}
+                          onChange={(e) => handleDocFileChange(docType, e.target.files?.[0] ?? null)}
+                          type="file"
+                        />
+                      </label>
+                      {uploaded ? (
+                        <Button onClick={() => removeDocument(uploaded.id)} size="sm" variant="destructive">
+                          <Trash2 className="h-3 w-3" />
                         </Button>
                       ) : null}
-                      <Button onClick={closeDocForm} size="sm" type="button" variant="ghost">Cancel</Button>
                     </div>
-                  </form>
-                </div>
-              ) : null}
-
-              {/* Document table */}
-              {applicationDocuments.length === 0 && !showDocForm ? (
-                <div className="rounded-xl border border-dashed border-border p-6 text-center">
-                  <Upload className="mx-auto mb-2 h-8 w-8 text-muted-foreground/50" />
-                  <p className="text-sm text-muted-foreground">No documents uploaded yet.</p>
-                  {selectedApplicationId ? (
-                    <Button className="mt-3" onClick={() => openDocForm()} size="sm" variant="outline">
-                      Upload your first document
-                    </Button>
-                  ) : null}
-                </div>
-              ) : applicationDocuments.length > 0 ? (
-                <div className="overflow-x-auto rounded-xl border border-border">
-                  <table className="min-w-full divide-y divide-border/80 text-left text-sm">
-                    <thead className="bg-muted/40 text-xs uppercase tracking-[0.16em] text-muted-foreground">
-                      <tr>
-                        <th className="px-4 py-3 font-semibold" scope="col">Document</th>
-                        <th className="px-4 py-3 font-semibold" scope="col">File</th>
-                        <th className="px-4 py-3 font-semibold" scope="col">Expiry</th>
-                        <th className="px-4 py-3 font-semibold" scope="col">Status</th>
-                        <th className="px-4 py-3 font-semibold" scope="col">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-border/60">
-                      {applicationDocuments.map((doc) => (
-                        <tr
-                          className={`transition hover:bg-muted/30 ${editingDocId === doc.id ? "bg-primary/5" : ""}`}
-                          key={doc.id}
-                        >
-                          <td className="px-4 py-3 font-medium text-foreground">{doc.document}</td>
-                          <td className="px-4 py-3">
-                            {doc.fileUrl ? (
-                              <a
-                                className="inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline"
-                                href={doc.fileUrl}
-                                rel="noopener noreferrer"
-                                target="_blank"
-                              >
-                                View file
-                              </a>
-                            ) : (
-                              <span className="text-xs text-muted-foreground">No file</span>
-                            )}
-                          </td>
-                          <td className="px-4 py-3 text-muted-foreground">{doc.expiry}</td>
-                          <td className="px-4 py-3"><StatusBadge status={doc.status} /></td>
-                          <td className="px-4 py-3">
-                            <div className="flex gap-2">
-                              <Button onClick={() => openDocForm(doc.id)} size="sm" variant="outline">
-                                <PencilLine className="mr-1 h-3 w-3" />Edit
-                              </Button>
-                              <Button onClick={() => removeDocument(doc.id)} size="sm" variant="destructive">
-                                <Trash2 className="h-3 w-3" />
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : null}
+                  </div>
+                );
+              })}
             </CardContent>
           </Card>
 
@@ -781,133 +612,177 @@ export function VendorApplicationsPage() {
 }
 
 export function VendorStallPage() {
-  const { stall, requestLeaseRenewal, submitSupportRequest } = useVendorWorkspace();
+  const navigate = useNavigate();
+  const { isReady, stall, requestLeaseRenewal, submitSupportRequest } = useVendorWorkspace();
+  const [showSupportModal, setShowSupportModal] = useState(false);
+  const [isRequestingRenewal, setIsRequestingRenewal] = useState(false);
 
   const form = useForm<SupportRequestValues>({
     resolver: zodResolver(supportRequestSchema),
-    defaultValues: {
-      subject: "",
-      detail: "",
-    },
+    defaultValues: { subject: "", detail: "" },
   });
 
-  const onSubmit = form.handleSubmit(async (values) => {
-    await submitSupportRequest(values);
-    form.reset({ subject: "", detail: "" });
-    toast.success("Support request sent to operations.");
+  const hasStall = stall.stall !== "No stall assigned";
+  const hasLease = stall.leaseStart !== "-";
+  const renewalPending =
+    stall.renewalStatus === "Pending Renewal Review" ||
+    stall.supportRequests.some((item) => item.subject === "Lease Renewal Request" && item.status !== "Resolved");
+  const paged = usePagination(stall.supportRequests);
+
+  const onRequestRenewal = async () => {
+    setIsRequestingRenewal(true);
+    try {
+      await requestLeaseRenewal();
+      toast.success("Lease renewal request sent to the market office.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Unable to request lease renewal.");
+    } finally {
+      setIsRequestingRenewal(false);
+    }
+  };
+
+  const onSubmitSupport = form.handleSubmit(async (values) => {
+    try {
+      await submitSupportRequest(values);
+      form.reset();
+      setShowSupportModal(false);
+      toast.success("Support request submitted.");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Unable to submit support request.");
+    }
   });
+
+  if (!isReady) {
+    return <LoadingCard message="Loading stall information..." />;
+  }
 
   return (
     <div className="space-y-6">
       <PageHeader
         action={
-          <div className="flex flex-wrap gap-3">
-            <Button
-              disabled={stall.renewalStatus === "Pending Renewal Review"}
-              onClick={async () => {
-                await requestLeaseRenewal();
-                toast.success("Lease renewal request submitted.");
-              }}
-              variant="secondary"
-            >
-              <RefreshCcw className="mr-2 h-4 w-4" />
-              Request renewal
+          hasStall ? (
+            <Button onClick={() => setShowSupportModal(true)} variant="secondary">
+              <Send className="mr-2 h-4 w-4" />Report a stall concern
             </Button>
-            <Button onClick={() => window.print()} variant="outline">
-              <Printer className="mr-2 h-4 w-4" />
-              Print lease summary
-            </Button>
-          </div>
+          ) : undefined
         }
-        description="Review your assigned stall, request renewal, and file operational support concerns."
+        description="View your assigned stall, lease period, and requests sent to the market office."
         eyebrow="Assigned stall"
-        title={stall.stall}
+        title="My stall"
       />
 
-      <div className="grid gap-6 xl:grid-cols-[1fr_1fr]">
+      {!hasStall ? (
         <Card>
-          <CardHeader>
-            <CardTitle>Lease details</CardTitle>
-            <CardDescription>Current assignment data and renewal posture.</CardDescription>
-          </CardHeader>
-          <CardContent className="grid gap-4 md:grid-cols-2">
-            <InfoItem label="Section" value={stall.section} />
-            <InfoItem label="Type" value={stall.type} />
-            <InfoItem label="Monthly rate" value={stall.rate} />
-            <InfoItem label="Lease start" value={stall.leaseStart} />
-            <InfoItem label="Lease end" value={stall.leaseEnd} />
-            <InfoItem
-              label="Renewal status"
-              value={
-                stall.renewalRequestedAt
-                  ? `${stall.renewalStatus} on ${stall.renewalRequestedAt}`
-                  : stall.renewalStatus
-              }
-            />
-            <div className="md:col-span-2">
-              <InfoItem label="Notes" value={stall.notes} />
-            </div>
+          <CardContent className="space-y-4 p-6">
+            <EmptyState message="No stall has been assigned to your account yet. Submit a stall application and the market office will assign one once it is approved." />
+            <Button onClick={() => navigate("/vendor/applications")} variant="secondary">
+              <FilePlus2 className="mr-2 h-4 w-4" />Go to applications
+            </Button>
           </CardContent>
         </Card>
+      ) : (
+        <>
+          <Card>
+            <CardHeader>
+              <CardTitle>Stall details</CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <InfoItem label="Stall" value={stall.stall} />
+              <InfoItem label="Section" value={stall.section} />
+              <InfoItem label="Stall type" value={stall.type} />
+              <InfoItem label="Monthly rate" value={stall.rate} />
+            </CardContent>
+          </Card>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>Request support</CardTitle>
-            <CardDescription>Use this form for repairs, access issues, or stall-side concerns.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form className="space-y-4" onSubmit={onSubmit}>
-              <FieldGroup label="Request subject">
-                <Input placeholder="Example: Drainage concern" {...form.register("subject")} />
-                <FieldError message={form.formState.errors.subject?.message} />
-              </FieldGroup>
-
-              <FieldGroup label="Details">
-                <Textarea rows={4} {...form.register("detail")} />
-                <FieldError message={form.formState.errors.detail?.message} />
-              </FieldGroup>
-
-              <Button disabled={form.formState.isSubmitting} type="submit">
-                <Wrench className="mr-2 h-4 w-4" />
-                Submit support request
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
-      </div>
+          <Card>
+            <CardHeader>
+              <CardTitle>Lease</CardTitle>
+              <CardDescription>
+                {hasLease ? "Your current lease period and renewal status." : "No lease record is on file for this stall yet."}
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="grid gap-3 md:grid-cols-3">
+                <InfoItem label="Lease start" value={stall.leaseStart} />
+                <InfoItem label="Lease end" value={stall.leaseEnd} />
+                <InfoItem label="Renewal" value={renewalPending ? "Pending Renewal Review" : "Not Requested"} />
+              </div>
+              {hasLease ? (
+                <Button disabled={renewalPending || isRequestingRenewal} onClick={onRequestRenewal} variant="outline">
+                  <RefreshCcw className="mr-2 h-4 w-4" />
+                  {renewalPending ? "Renewal requested" : isRequestingRenewal ? "Sending request..." : "Request lease renewal"}
+                </Button>
+              ) : null}
+            </CardContent>
+          </Card>
+        </>
+      )}
 
       <Card>
         <CardHeader>
-          <CardTitle>Support request history</CardTitle>
-          <CardDescription>Recent issues you have already raised for this stall.</CardDescription>
+          <CardTitle>My requests</CardTitle>
+          <CardDescription>Stall concerns and renewal requests you have sent to the market office.</CardDescription>
         </CardHeader>
-        <CardContent className="space-y-4">
+        <CardContent className="p-0">
           {stall.supportRequests.length === 0 ? (
-            <EmptyState message="No stall support requests yet." />
+            <div className="p-6"><EmptyState message="No requests on file." /></div>
           ) : (
-            stall.supportRequests.map((item) => (
-              <div className="rounded-2xl border border-border/70 bg-background/70 p-4" key={item.id}>
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div>
-                    <p className="font-medium text-foreground">{item.subject}</p>
-                    <p className="mt-2 text-sm leading-6 text-muted-foreground">{item.detail}</p>
-                  </div>
-                  <StatusBadge status={item.status} />
-                </div>
-                <p className="mt-3 text-xs uppercase tracking-[0.18em] text-primary">{item.requestedAt}</p>
-              </div>
-            ))
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-border/80 text-left text-sm">
+                <thead className="bg-muted/60 text-xs uppercase tracking-[0.18em] text-muted-foreground">
+                  <tr>
+                    <th className="px-6 py-4 font-semibold" scope="col">Subject</th>
+                    <th className="px-6 py-4 font-semibold" scope="col">Detail</th>
+                    <th className="px-6 py-4 font-semibold" scope="col">Requested</th>
+                    <th className="px-6 py-4 font-semibold" scope="col">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {paged.rows.map((item) => (
+                    <tr className="transition hover:bg-muted/30" key={item.id}>
+                      <td className="px-6 py-4 font-medium text-foreground">{item.subject}</td>
+                      <td className="max-w-[320px] px-6 py-4 text-muted-foreground">{item.detail}</td>
+                      <td className="px-6 py-4 text-muted-foreground">{item.requestedAt}</td>
+                      <td className="px-6 py-4"><StatusBadge status={item.status} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
+          <Pagination {...paged.pager} className="px-6 py-4" />
         </CardContent>
       </Card>
+
+      {showSupportModal ? (
+        <VendorModal onClose={() => setShowSupportModal(false)} title="Report a stall concern">
+          <form className="space-y-4" onSubmit={onSubmitSupport}>
+            <FieldGroup label="Subject">
+              <Input placeholder="e.g. Leaking roof, broken lock" {...form.register("subject")} />
+              <FieldError message={form.formState.errors.subject?.message} />
+            </FieldGroup>
+            <FieldGroup label="Details">
+              <Textarea rows={4} {...form.register("detail")} />
+              <FieldError message={form.formState.errors.detail?.message} />
+            </FieldGroup>
+            <div className="flex flex-wrap gap-3 border-t border-border pt-4">
+              <Button disabled={form.formState.isSubmitting} type="submit">
+                <Send className="mr-2 h-4 w-4" />Submit request
+              </Button>
+              <Button onClick={() => setShowSupportModal(false)} type="button" variant="ghost">Cancel</Button>
+            </div>
+          </form>
+        </VendorModal>
+      ) : null}
     </div>
   );
 }
 
 export function VendorBillingPage() {
-  const { billings, recordPayment } = useVendorWorkspace();
+  const { billings, paymentMethods, gcashPayment, recordPayment } = useVendorWorkspace();
   const [selectedBillingId, setSelectedBillingId] = useState<string | null>(null);
   const [showPayModal, setShowPayModal] = useState(false);
+  const [paymentProof, setPaymentProof] = useState<File | null>(null);
 
   const orderedBillings = useMemo(
     () => [...billings].sort((left, right) => new Date(right.dueDate).getTime() - new Date(left.dueDate).getTime()),
@@ -920,6 +795,7 @@ export function VendorBillingPage() {
     setSelectedBillingId(next?.id ?? null);
   }, [billings, orderedBillings, selectedBillingId]);
 
+  const paged = usePagination(orderedBillings);
   const selectedBilling = orderedBillings.find((item) => item.id === selectedBillingId) ?? null;
   const remainingBalance = selectedBilling ? Math.max(selectedBilling.amountDue - selectedBilling.amountPaid, 0) : 0;
   const totalOutstanding = billings.reduce((sum, item) => sum + Math.max(item.amountDue - item.amountPaid, 0), 0);
@@ -927,12 +803,13 @@ export function VendorBillingPage() {
 
   const form = useForm<PaymentValues>({
     resolver: zodResolver(paymentSchema),
-    defaultValues: { amount: remainingBalance ? String(remainingBalance) : "", method: "Cash", reference: "" },
+    defaultValues: { amount: remainingBalance ? String(remainingBalance) : "", method: paymentMethods[0] ?? "Cash", reference: "", advanceMonths: "1" },
   });
 
   useEffect(() => {
-    form.reset({ amount: remainingBalance ? String(remainingBalance) : "", method: "Cash", reference: "" });
-  }, [form, remainingBalance, selectedBillingId]);
+    form.reset({ amount: remainingBalance ? String(remainingBalance) : "", method: paymentMethods[0] ?? "Cash", reference: "", advanceMonths: "1" });
+    setPaymentProof(null);
+  }, [form, paymentMethods, remainingBalance, selectedBillingId]);
 
   const openPay = (id: string) => {
     setSelectedBillingId(id);
@@ -942,13 +819,22 @@ export function VendorBillingPage() {
   const onSubmit = form.handleSubmit(async (values) => {
     if (!selectedBilling) return;
     const amount = Number(values.amount);
-    if (amount > remainingBalance) {
+    const advanceMonths = Number(values.advanceMonths);
+    if (advanceMonths === 1 && amount > remainingBalance) {
       form.setError("amount", { type: "manual", message: `Payment cannot exceed ${formatCurrency(remainingBalance)}.` });
       return;
     }
-    await recordPayment({ billingId: selectedBilling.id, amount, method: values.method, reference: values.reference });
+    if (values.method === "GCash" && !values.reference?.trim()) {
+      form.setError("reference", { type: "manual", message: "GCash reference number is required." });
+      return;
+    }
+    if (!paymentProof) {
+      toast.error(values.method === "GCash" ? "Upload a screenshot of your GCash payment." : "Upload a photo of the official receipt issued to you.");
+      return;
+    }
+    await recordPayment({ billingId: selectedBilling.id, amount, method: values.method, reference: values.reference, proof: paymentProof, advanceMonths });
     setShowPayModal(false);
-    toast.success("Payment recorded in the billing ledger.");
+    toast.success("Payment submitted for finance verification.");
   });
 
   return (
@@ -993,7 +879,7 @@ export function VendorBillingPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
-                  {orderedBillings.map((item) => {
+                  {paged.rows.map((item) => {
                     const remaining = Math.max(item.amountDue - item.amountPaid, 0);
                     return (
                       <tr className={`transition hover:bg-muted/30 ${item.id === selectedBillingId ? "bg-primary/5" : ""}`} key={item.id}>
@@ -1019,6 +905,7 @@ export function VendorBillingPage() {
               </table>
             </div>
           )}
+          <Pagination {...paged.pager} className="px-6 py-4" />
         </CardContent>
       </Card>
 
@@ -1030,17 +917,56 @@ export function VendorBillingPage() {
           </div>
           <form className="space-y-4" onSubmit={onSubmit}>
             <FieldGroup label="Payment amount">
-              <Input min="0" step="0.01" type="number" {...form.register("amount")} />
+              <Input disabled={Number(form.watch("advanceMonths")) > 1} min="0" step="0.01" type="number" {...form.register("amount")} />
               <FieldError message={form.formState.errors.amount?.message} />
+              {Number(form.watch("advanceMonths")) > 1 ? <p className="text-xs text-muted-foreground">Full outstanding balances for the selected months will be calculated automatically.</p> : null}
+            </FieldGroup>
+            <FieldGroup label="Months to cover">
+              <Input max="12" min="1" type="number" {...form.register("advanceMonths")} />
+              <p className="text-xs text-muted-foreground">Choose 2–12 to create and pay future monthly bills in advance.</p>
             </FieldGroup>
             <FieldGroup label="Payment method">
               <Select {...form.register("method")}>
-                <option>Cash</option><option>GCash</option><option>Bank Transfer</option>
+                {paymentMethods.map((method) => <option key={method}>{method}</option>)}
               </Select>
               <FieldError message={form.formState.errors.method?.message} />
             </FieldGroup>
+            {form.watch("method") === "GCash" ? (
+              <div className="flex flex-col items-center gap-2 rounded-2xl border border-border bg-white p-4 text-center">
+                {gcashPayment.qrImage ? (
+                  <>
+                    <p className="text-sm font-medium text-foreground">Scan with GCash and send your payment.</p>
+                    <img alt="GCash QR code of the market office" className="h-auto w-56 max-w-full" src={gcashPayment.qrImage} />
+                    {gcashPayment.accountName ? <p className="text-sm font-semibold text-foreground">{gcashPayment.accountName}</p> : null}
+                    {gcashPayment.accountNumber ? <p className="text-sm text-muted-foreground">{gcashPayment.accountNumber}</p> : null}
+                    <p className="text-sm text-muted-foreground">Then type the reference number below, attach the screenshot, and press Record payment.</p>
+                  </>
+                ) : (
+                  <p className="text-sm text-muted-foreground">The GCash QR code is not set up yet. Please ask the market office where to send your payment.</p>
+                )}
+              </div>
+            ) : null}
             <FieldGroup label="Reference number">
-              <Input placeholder="Optional reference or OR number" {...form.register("reference")} />
+              <Input placeholder={form.watch("method") === "GCash" ? "Required GCash reference" : "Optional reference or OR number"} {...form.register("reference")} />
+              <FieldError message={form.formState.errors.reference?.message} />
+            </FieldGroup>
+            <FieldGroup label={form.watch("method") === "GCash" ? "GCash payment screenshot *" : "Photo of official receipt *"}>
+              <Input accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={(event) => {
+                const file = event.target.files?.[0] ?? null;
+                if (file && file.size > 10 * 1024 * 1024) {
+                  toast.error("Proof of payment must be 10 MB or smaller.");
+                  event.target.value = "";
+                  setPaymentProof(null);
+                  return;
+                }
+                setPaymentProof(file);
+              }} type="file" />
+              <p className="text-xs text-muted-foreground">
+                {form.watch("method") === "GCash"
+                  ? "Upload the GCash confirmation showing the amount and reference number."
+                  : "Upload a clear photo of the receipt you were given when you paid at the municipal office."}
+                {" "}PDF, JPG, PNG, or WebP; maximum 10 MB.
+              </p>
             </FieldGroup>
             <div className="flex flex-wrap gap-3 border-t border-border pt-4">
               <Button disabled={form.formState.isSubmitting || remainingBalance <= 0} type="submit">
@@ -1057,6 +983,7 @@ export function VendorBillingPage() {
 
 export function VendorNotificationsPage() {
   const { notifications, deleteNotification, markAllNotificationsRead, toggleNotificationRead } = useVendorWorkspace();
+  const [openedNotificationId, setOpenedNotificationId] = useState<string | null>(null);
 
   const orderedNotifications = useMemo(
     () => [...notifications].sort((left, right) => Number(left.read) - Number(right.read)),
@@ -1064,6 +991,7 @@ export function VendorNotificationsPage() {
   );
 
   const unreadCount = notifications.filter((n) => !n.read).length;
+  const paged = usePagination(orderedNotifications);
 
   return (
     <div className="space-y-6">
@@ -1101,8 +1029,15 @@ export function VendorNotificationsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
-                  {orderedNotifications.map((item) => (
-                    <tr className={`transition hover:bg-muted/30 ${!item.read ? "bg-warning/5" : ""}`} key={item.id}>
+                  {paged.rows.map((item) => (
+                    <tr
+                      className={`cursor-pointer transition hover:bg-muted/30 ${!item.read ? "bg-warning/5" : ""}`}
+                      key={item.id}
+                      onClick={() => {
+                        setOpenedNotificationId(item.id);
+                        if (!item.read) void toggleNotificationRead(item.id);
+                      }}
+                    >
                       <td className="px-6 py-4 font-medium text-foreground">{item.title}</td>
                       <td className="max-w-[260px] px-6 py-4 text-muted-foreground">
                         <p className="truncate">{item.detail}</p>
@@ -1114,10 +1049,7 @@ export function VendorNotificationsPage() {
                       <td className="px-6 py-4 text-xs uppercase tracking-[0.14em] text-primary">{item.timestamp}</td>
                       <td className="px-6 py-4">
                         <div className="flex gap-2">
-                          <Button onClick={() => toggleNotificationRead(item.id)} size="sm" variant="outline">
-                            <Check className="mr-2 h-3 w-3" />{item.read ? "Unread" : "Read"}
-                          </Button>
-                          <Button onClick={() => deleteNotification(item.id)} size="sm" variant="destructive">
+                          <Button onClick={(event) => { event.stopPropagation(); void deleteNotification(item.id); }} size="sm" variant="destructive">
                             <Trash2 className="h-3 w-3" />
                           </Button>
                         </div>
@@ -1128,8 +1060,18 @@ export function VendorNotificationsPage() {
               </table>
             </div>
           )}
+          <Pagination {...paged.pager} className="px-6 py-4" />
         </CardContent>
       </Card>
+      {openedNotificationId ? (() => {
+        const opened = notifications.find((item) => item.id === openedNotificationId);
+        return opened ? (
+          <VendorModal onClose={() => setOpenedNotificationId(null)} title={opened.title}>
+            <p className="whitespace-pre-wrap text-sm leading-6 text-muted-foreground">{opened.detail}</p>
+            <div className="flex justify-end"><Button onClick={() => setOpenedNotificationId(null)}>Close</Button></div>
+          </VendorModal>
+        ) : null;
+      })() : null}
     </div>
   );
 }
@@ -1254,7 +1196,10 @@ function ApplicationsTable({
   onSelect: (applicationId: string) => void;
   onDelete: (applicationId: string) => void;
 }) {
+  const paged = usePagination(applications);
+
   return (
+    <>
     <div className="overflow-x-auto">
       <table className="min-w-full text-left text-sm">
         <thead className="border-y border-border/70 bg-muted/35 text-xs uppercase tracking-[0.18em] text-muted-foreground">
@@ -1267,7 +1212,7 @@ function ApplicationsTable({
           </tr>
         </thead>
         <tbody className="divide-y divide-border/60">
-          {applications.map((item) => {
+          {paged.rows.map((item) => {
             const selected = item.id === selectedApplicationId;
 
             return (
@@ -1337,6 +1282,8 @@ function ApplicationsTable({
         </tbody>
       </table>
     </div>
+    <Pagination {...paged.pager} className="px-5 py-4" />
+    </>
   );
 }
 
@@ -1579,7 +1526,7 @@ function buildApplicationTimeline(application: VendorApplication) {
       active: reachedIndex >= 4,
       description:
         application.status === "Assigned"
-          ? `Assigned to ${application.preferredStallLabel}.`
+          ? `Application completed and assigned to ${application.preferredStallLabel}.`
           : "Waiting for stall assignment.",
     },
   ];

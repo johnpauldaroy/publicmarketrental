@@ -16,6 +16,7 @@ import {
   Tooltip,
 } from "chart.js";
 import { Bar, Doughnut, Line } from "react-chartjs-2";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Activity,
   BellRing,
@@ -28,6 +29,7 @@ import {
   PencilLine,
   Plus,
   Printer,
+  ExternalLink,
   Save,
   Send,
   ShieldAlert,
@@ -39,19 +41,16 @@ import { toast } from "sonner";
 import { ReportFilters } from "@/features/reports/report-filters";
 import { useAuth } from "@/features/auth/auth-context";
 import {
-  createAdminNotification,
-  createAssignment,
   createBilling,
   createPayment,
+  createVendorAccount,
   createWalkInApplication,
+  deleteVendor,
   deleteStall,
   fetchAdminDashboardSnapshot,
   fetchApplicationDocuments,
   fetchApplications,
-  fetchAssignments,
   fetchBillings,
-  fetchLeaseOptions,
-  fetchLeases,
   fetchNotifications,
   fetchPayments,
   fetchReports,
@@ -62,28 +61,33 @@ import {
   fetchStalls,
   fetchUserOptions,
   fetchVendorOptions,
+  fetchVendorLeaseRates,
   fetchVendorRegistry,
   fetchViolations,
+  completeApplicationAssignment,
   saveDocumentRequirement,
   saveStall,
   saveSystemSetting,
   saveViolation,
+  reviewPayment,
   toggleAdminNotificationRead,
   updateApplicationReview,
   updateBilling,
   updateDocumentVerification,
-  updateLease,
   updateStaffRecord,
   updateVendorRecord,
   type AdminOption,
   type AdminStallRecord,
   type ReportFiltersInput,
+  createAdminNotification,
   deleteAdminNotification,
   deleteViolation,
 } from "@/integrations/supabase/admin-service";
 import { isSupabaseConfigured } from "@/integrations/supabase/client";
+import { toGcashPayment } from "@/lib/utils";
 import { DataTable } from "@/components/shared/data-table";
 import { PageHeader } from "@/components/shared/page-header";
+import { Pagination, usePagination } from "@/components/shared/pagination";
 import { StallHeatMap } from "@/components/shared/stall-heat-map";
 import { StatCard } from "@/components/shared/stat-card";
 import { Badge } from "@/components/ui/badge";
@@ -110,8 +114,6 @@ const queryKeys = {
   applications: ["admin-applications"],
   applicationDocuments: (id: string) => ["admin-application-documents", id],
   stalls: ["admin-stalls"],
-  assignments: ["admin-assignments"],
-  leases: ["admin-leases"],
   billings: ["admin-billings"],
   payments: ["admin-payments"],
   violations: ["admin-violations"],
@@ -119,16 +121,17 @@ const queryKeys = {
   staff: ["admin-staff"],
   settings: ["admin-settings"],
   sectionOptions: ["admin-section-options"],
-  userOptions: ["admin-user-options"],
-  vendorOptions: ["admin-vendor-options"],
   stallOptions: ["admin-stall-options"],
-  leaseOptions: ["admin-lease-options"],
+  userOptions: ["admin-user-options"],
+  vendorOptions: ["admin-vendor-options"]
 } as const;
 
 const defaultReportFilters: ReportFiltersInput = {
-  dateFrom: "2026-03-01",
-  dateTo: "2026-03-22",
-  section: "All sections",
+  month: "All months",
+  year: String(new Date().getFullYear()),
+  section: "All blocks",
+  stallNumber: "",
+  vendorName: "",
   paymentStatus: "Any status",
 };
 
@@ -156,7 +159,7 @@ export function AdminDashboardPage() {
       </h2>
 
       {isPending ? <LoadingCard message="Loading admin dashboard..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
 
       {!isPending && !error && data ? (
         <>
@@ -231,7 +234,9 @@ export function AdminVendorsPage() {
   const { user } = useAuth();
   const { data, isPending, error } = useQuery({ queryKey: queryKeys.vendors, queryFn: fetchVendorRegistry, enabled: isSupabaseConfigured });
   const [editId, setEditId] = useState<string | null>(null);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
   const [form, setForm] = useState({ fullName: "", email: "", phone: "", businessName: "", businessType: "", status: "Active" });
+  const paged = usePagination(data?.rows ?? []);
 
   const openEdit = (id: string) => {
     const v = data?.rows.find((r) => r.id === id);
@@ -241,17 +246,59 @@ export function AdminVendorsPage() {
   };
 
   const selected = data?.rows.find((r) => r.id === editId);
+  const selectedForDelete = data?.rows.find((r) => r.id === deleteId);
 
   const saveVendor = useMutation({
     mutationFn: async () => updateVendorRecord(user!.id, { profileId: selected!.profileId, vendorId: selected!.id, ...form }),
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.vendors }); toast.success("Vendor record updated."); setEditId(null); },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const notifyVendor = useMutation({
     mutationFn: async () => createAdminNotification(user!.id, { userId: selected!.profileId, title: "Account update", message: `${form.businessName} was updated by the market office.`, type: "update", link: "/vendor/profile" }),
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.notifications }); toast.success("Vendor notification sent."); },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+
+  const emptyNewVendor = { fullName: "", email: "", phone: "", businessName: "", businessType: "", password: "" };
+  const [showAdd, setShowAdd] = useState(false);
+  const [newVendor, setNewVendor] = useState(emptyNewVendor);
+  const canAddVendor =
+    newVendor.fullName.trim().length >= 3 &&
+    /^\S+@\S+\.\S+$/.test(newVendor.email.trim()) &&
+    newVendor.businessName.trim().length >= 2 &&
+    newVendor.password.length >= 8;
+
+  const addVendor = useMutation({
+    mutationFn: async () => createVendorAccount(user!.id, newVendor),
+    onSuccess: async (result) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.vendors }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.vendorOptions }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.userOptions }),
+      ]);
+      toast.success(result.requiresEmailConfirmation ? "Vendor created. They must confirm their email before signing in." : "Vendor created.");
+      setShowAdd(false);
+      setNewVendor(emptyNewVendor);
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+
+  const removeVendor = useMutation({
+    mutationFn: async () => deleteVendor(user!.id, deleteId!),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.vendors }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.dashboard }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.stalls }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.billings }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.payments }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.violations }),
+      ]);
+      toast.success("Vendor deleted.");
+      setDeleteId(null);
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
@@ -259,7 +306,7 @@ export function AdminVendorsPage() {
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
         <h2 style={{ fontSize: "22px", fontWeight: 700, color: "#1e3a8a", margin: 0 }}>VENDOR MANAGEMENT</h2>
         <button
-          onClick={() => {}}
+          onClick={() => setShowAdd(true)}
           style={{ background: "#1e3a8a", color: "#fff", border: "none", borderRadius: "8px", padding: "10px 20px", fontSize: "14px", fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: "8px" }}
           type="button"
         >
@@ -267,12 +314,12 @@ export function AdminVendorsPage() {
         </button>
       </div>
       {isPending ? <LoadingCard message="Loading vendor registry..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <MockupTable
-          head={["STALL #", "VENDOR NAME", "CONTACT", "TYPE", "RENT", "PAYMENT STATUS", "ACTIONS"]}
+          head={["STALL #", "VENDOR NAME", "CONTACT", "BUSINESS TYPE", "RENT", "BALANCE", "PAYMENT STATUS", "ACCOUNT", "ACTIONS"]}
         >
-          {data.rows.map((item) => (
+          {paged.rows.map((item) => (
             <MockupTr key={item.id}>
               <MockupTd><span style={{ fontWeight: 600 }}>{item.assignedStall || "—"}</span></MockupTd>
               <MockupTd>{item.fullName}</MockupTd>
@@ -282,19 +329,22 @@ export function AdminVendorsPage() {
                   <div>{item.phone}</div>
                 </div>
               </MockupTd>
-              <MockupTd>{item.businessType || "Indoor"}</MockupTd>
+              <MockupTd>{item.businessType || "—"}</MockupTd>
+              <MockupTd>{item.rent > 0 ? formatCurrency(item.rent) : "—"}</MockupTd>
               <MockupTd>{formatCurrency(item.balance)}</MockupTd>
+              <MockupTd><PaymentStatusBadge status={item.paymentStatus} /></MockupTd>
               <MockupTd><PaymentStatusBadge status={item.status} /></MockupTd>
               <MockupTd>
                 <div style={{ display: "flex", gap: "12px" }}>
                   <button onClick={() => openEdit(item.id)} style={{ background: "none", border: "none", color: "#1e3a8a", fontWeight: 600, cursor: "pointer", fontSize: "14px", padding: 0 }} type="button">Edit</button>
-                  <button style={{ background: "none", border: "none", color: "#ef4444", fontWeight: 600, cursor: "pointer", fontSize: "14px", padding: 0 }} type="button">Delete</button>
+                  <button onClick={() => setDeleteId(item.id)} style={{ background: "none", border: "none", color: "#ef4444", fontWeight: 600, cursor: "pointer", fontSize: "14px", padding: 0 }} type="button">Delete</button>
                 </div>
               </MockupTd>
             </MockupTr>
           ))}
         </MockupTable>
       ) : null}
+      <Pagination {...paged.pager} />
 
       {editId && selected ? (
         <Modal onClose={() => setEditId(null)} title="Edit vendor">
@@ -317,6 +367,36 @@ export function AdminVendorsPage() {
           </ModalFooter>
         </Modal>
       ) : null}
+
+      {showAdd ? (
+        <Modal onClose={() => setShowAdd(false)} title="Add new vendor">
+          <FormGrid>
+            <Field label="Full name"><Input onChange={(e) => setNewVendor((c) => ({ ...c, fullName: e.target.value }))} value={newVendor.fullName} /></Field>
+            <Field label="Email"><Input onChange={(e) => setNewVendor((c) => ({ ...c, email: e.target.value }))} type="email" value={newVendor.email} /></Field>
+            <Field label="Phone"><Input onChange={(e) => setNewVendor((c) => ({ ...c, phone: e.target.value }))} value={newVendor.phone} /></Field>
+            <Field label="Temporary password"><Input autoComplete="new-password" onChange={(e) => setNewVendor((c) => ({ ...c, password: e.target.value }))} type="password" value={newVendor.password} /></Field>
+            <Field label="Business name"><Input onChange={(e) => setNewVendor((c) => ({ ...c, businessName: e.target.value }))} value={newVendor.businessName} /></Field>
+            <Field label="Business type"><Input onChange={(e) => setNewVendor((c) => ({ ...c, businessType: e.target.value }))} value={newVendor.businessType} /></Field>
+          </FormGrid>
+          <p className="text-xs text-muted-foreground">
+            This creates a vendor login. Password must be at least 8 characters; share it with the vendor so they can sign in and change it.
+          </p>
+          <ModalFooter>
+            <Button disabled={!canAddVendor || addVendor.isPending} onClick={() => addVendor.mutate()}><Plus className="mr-2 h-4 w-4" />{addVendor.isPending ? "Creating…" : "Create vendor"}</Button>
+            <Button onClick={() => setShowAdd(false)} variant="ghost">Cancel</Button>
+          </ModalFooter>
+        </Modal>
+      ) : null}
+
+      {deleteId && selectedForDelete ? (
+        <ConfirmDeleteModal
+          isPending={removeVendor.isPending}
+          message={`This will delete ${selectedForDelete.fullName}'s vendor record and related vendor records such as applications, leases, billings, payments, and violations.`}
+          onClose={() => setDeleteId(null)}
+          onConfirm={() => removeVendor.mutate()}
+          title="Delete vendor"
+        />
+      ) : null}
     </div>
   );
 }
@@ -326,13 +406,19 @@ export function AdminVendorsPage() {
 export function AdminApplicationsPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
-  const { data, isPending, error } = useQuery({ queryKey: queryKeys.applications, queryFn: fetchApplications, enabled: isSupabaseConfigured });
+  const { data, isPending, isFetching, error } = useQuery({ queryKey: queryKeys.applications, queryFn: fetchApplications, enabled: isSupabaseConfigured });
+  const [searchParams, setSearchParams] = useSearchParams();
   const { data: vendorOptions = [] } = useQuery({ queryKey: queryKeys.vendorOptions, queryFn: fetchVendorOptions, enabled: isSupabaseConfigured });
+  const { data: stallOptions = [] } = useQuery({ queryKey: queryKeys.stallOptions, queryFn: () => fetchStallOptions(), enabled: isSupabaseConfigured });
   const [modal, setModal] = useState<"review" | "details" | "walk-in" | null>(null);
   const [reviewId, setReviewId] = useState("");
   const [remarks, setRemarks] = useState("");
   const [rejectionReason, setRejectionReason] = useState("");
+  const [assignedStallId, setAssignedStallId] = useState("");
   const [walkIn, setWalkIn] = useState({ vendorId: "", businessType: "", preferredSection: "Dry Goods", preferredStallType: "General Merchandise", remarks: "" });
+
+  const paged = usePagination(data?.rows ?? []);
+  const pendingPaged = usePagination((data?.rows ?? []).filter((r) => r.status === "Pending" || r.status === "Under Review"), 5);
 
   const selected = data?.rows.find((r) => r.id === reviewId);
   const { data: applicationDocuments = [], isPending: isDocumentsPending, error: documentsError } = useQuery({
@@ -347,6 +433,7 @@ export function AdminApplicationsPage() {
     setReviewId(id);
     setRemarks(app.remarks);
     setRejectionReason(app.rejectionReason);
+    setAssignedStallId(app.preferredStallId ?? "");
     setModal("review");
   };
 
@@ -357,6 +444,22 @@ export function AdminApplicationsPage() {
     setModal("details");
   };
 
+  // Opened from a vendor name on the notifications page
+  useEffect(() => {
+    const vendorProfileId = searchParams.get("vendor");
+    if (!vendorProfileId || !data || isFetching) return;
+    // Rows are newest first, so older notifications without an application id open the latest one
+    const target = data.rows.find((r) => r.id === searchParams.get("application"))
+      ?? data.rows.find((r) => r.vendorProfileId === vendorProfileId);
+    if (target) {
+      setReviewId(target.id);
+      setModal("details");
+    } else {
+      toast.info("This vendor has no application on file.", { id: "no-application" });
+    }
+    setSearchParams({}, { replace: true });
+  }, [data, isFetching, searchParams, setSearchParams]);
+
   const review = useMutation({
     mutationFn: async (status: "under_review" | "approved" | "needs_resubmission" | "rejected") =>
       updateApplicationReview(user!.id, { applicationId: reviewId, status, remarks, rejectionReason }),
@@ -365,7 +468,21 @@ export function AdminApplicationsPage() {
       toast.success("Application review updated.");
       setModal(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+
+  const completeAssignment = useMutation({
+    mutationFn: async () => completeApplicationAssignment(user!.id, { applicationId: reviewId, stallId: assignedStallId, remarks }),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.applications }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.dashboard }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.stalls }),
+      ]);
+      toast.success("Application completed and stall assigned.");
+      setModal(null);
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const verifyDocument = useMutation({
@@ -378,7 +495,7 @@ export function AdminApplicationsPage() {
       ]);
       toast.success("Document verification updated.");
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const createWalkIn = useMutation({
@@ -389,7 +506,7 @@ export function AdminApplicationsPage() {
       setModal(null);
       setWalkIn({ vendorId: "", businessType: "", preferredSection: "Dry Goods", preferredStallType: "General Merchandise", remarks: "" });
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
@@ -407,19 +524,20 @@ export function AdminApplicationsPage() {
         </div>
         <p style={{ fontSize: "13px", color: "#6b7280", margin: "0 0 16px" }}>Review and approve new vendor applications</p>
         {isPending ? <LoadingCard message="Loading applications..." /> : null}
-        {error ? <ErrorCard message={String(error)} /> : null}
-        {!isPending && !error && data && data.rows.filter((r) => r.status === "Pending" || r.status === "Under Review").length === 0 ? (
+        {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
+        {!isPending && !error && data && pendingPaged.pager.total === 0 ? (
           <p style={{ textAlign: "center", color: "#9ca3af", fontSize: "14px", padding: "16px 0" }}>No pending applications</p>
         ) : null}
-        {data?.rows.filter((r) => r.status === "Pending" || r.status === "Under Review").map((item) => (
+        {pendingPaged.rows.map((item) => (
           <div key={item.id} style={{ borderTop: "1px solid #f3f4f6", padding: "10px 0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <div>
-              <p style={{ margin: 0, fontWeight: 600, fontSize: "14px" }}>{item.vendorName}</p>
+              <button className="text-left text-sm font-semibold hover:underline" onClick={() => openDetails(item.id)} type="button">{item.vendorName}</button>
               <p style={{ margin: 0, fontSize: "12px", color: "#6b7280" }}>{item.businessType} · {item.updatedAt}</p>
             </div>
             <button onClick={() => openReview(item.id)} style={{ background: "#1e3a8a", color: "#fff", border: "none", borderRadius: "6px", padding: "6px 14px", fontSize: "12px", fontWeight: 600, cursor: "pointer" }} type="button">Review</button>
           </div>
         ))}
+        <Pagination {...pendingPaged.pager} className="border-t border-border/60 pt-3" />
       </div>
 
       {/* All Applications table */}
@@ -436,14 +554,23 @@ export function AdminApplicationsPage() {
           <MockupTable head={["DATE", "APPLICANT", "BUSINESS", "CONTACT", "PREFERENCE", "STATUS", "ACTIONS"]}>
             {data.rows.length === 0 ? (
               <tr><td colSpan={7} style={{ textAlign: "center", color: "#9ca3af", padding: "24px", fontSize: "14px" }}>No applications yet</td></tr>
-            ) : data.rows.map((item) => (
+            ) : paged.rows.map((item) => (
               <MockupTr key={item.id}>
                 <MockupTd style={{ color: "#6b7280", fontSize: "13px" }}>{item.updatedAt}</MockupTd>
-                <MockupTd style={{ fontWeight: 600 }}>{item.vendorName}</MockupTd>
+                <MockupTd>
+                  <button className="text-left font-semibold text-[#1e3a8a] hover:underline" onClick={() => openDetails(item.id)} type="button">{item.vendorName}</button>
+                </MockupTd>
                 <MockupTd>{item.businessType}</MockupTd>
                 <MockupTd style={{ color: "#6b7280", fontSize: "13px" }}>—</MockupTd>
                 <MockupTd>{item.preferredStallLabel}</MockupTd>
-                <MockupTd><AppStatusBadge status={item.status} /></MockupTd>
+                <MockupTd>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                    <AppStatusBadge status={item.status} />
+                    {item.status === "Assigned" ? (
+                      <Badge variant="success" style={{ width: "fit-content" }}>Assigned stall</Badge>
+                    ) : null}
+                  </div>
+                </MockupTd>
                 <MockupTd>
                   <div style={{ display: "flex", gap: "8px" }}>
                     <button onClick={() => openDetails(item.id)} style={{ background: "none", border: "none", color: "#1e3a8a", fontWeight: 600, cursor: "pointer", fontSize: "13px", padding: 0 }} type="button">View</button>
@@ -454,6 +581,7 @@ export function AdminApplicationsPage() {
             ))}
           </MockupTable>
         ) : null}
+        <Pagination {...paged.pager} className="mt-4" />
       </div>
     </div>
 
@@ -502,17 +630,7 @@ export function AdminApplicationsPage() {
                     <p className="mt-3 text-sm text-muted-foreground">
                       {document.remarks || "No remarks provided."}
                     </p>
-                    {document.fileUrl ? (
-                      <div className="mt-3">
-                        <Button
-                          onClick={() => window.open(document.fileUrl, "_blank", "noopener,noreferrer")}
-                          size="sm"
-                          variant="outline"
-                        >
-                          View file
-                        </Button>
-                      </div>
-                    ) : null}
+                    <DocumentPreview title={document.document} url={document.fileUrl} />
                   </div>
                 ))}
               </div>
@@ -563,16 +681,8 @@ export function AdminApplicationsPage() {
                     <p className="mt-3 text-sm text-muted-foreground">
                       {document.remarks || "No remarks provided."}
                     </p>
+                    <DocumentPreview title={document.document} url={document.fileUrl} />
                     <div className="mt-3 flex flex-wrap gap-2">
-                      {document.fileUrl ? (
-                        <Button
-                          onClick={() => window.open(document.fileUrl, "_blank", "noopener,noreferrer")}
-                          size="sm"
-                          variant="outline"
-                        >
-                          View file
-                        </Button>
-                      ) : null}
                       <Button
                         disabled={verifyDocument.isPending}
                         onClick={() =>
@@ -624,9 +734,23 @@ export function AdminApplicationsPage() {
           <Field label="Rejection / resubmission note">
             <Textarea onChange={(e) => setRejectionReason(e.target.value)} rows={3} value={rejectionReason} />
           </Field>
+          <Field label="Assign stall">
+            <Select onChange={(e) => setAssignedStallId(e.target.value)} value={assignedStallId}>
+              <option value="">Select a stall</option>
+              {(stallOptions as AdminOption[]).map((stall) => (
+                <option key={stall.value} value={stall.value}>{stall.label}</option>
+              ))}
+            </Select>
+            <p className="mt-2 text-xs text-muted-foreground">
+              Choose a stall to complete the application. This will create the lease and mark the stall as occupied.
+            </p>
+          </Field>
           <ModalFooter>
             <Button onClick={() => review.mutate("under_review")} variant="outline">Mark under review</Button>
             <Button onClick={() => review.mutate("approved")}><CheckCircle2 className="mr-2 h-4 w-4" />Approve</Button>
+            <Button disabled={!assignedStallId || completeAssignment.isPending} onClick={() => completeAssignment.mutate()}>
+              <CheckCircle2 className="mr-2 h-4 w-4" />Approve & assign
+            </Button>
             <Button onClick={() => review.mutate("needs_resubmission")} variant="secondary">Needs resubmission</Button>
             <Button onClick={() => review.mutate("rejected")} variant="destructive">Reject</Button>
           </ModalFooter>
@@ -673,7 +797,7 @@ export function AdminApplicationsPage() {
 
 // ─── Documents ────────────────────────────────────────────────────────────────
 
-export function AdminStallsPage() {
+export function AdminStallsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const { data, isPending, error } = useQuery({ queryKey: queryKeys.stalls, queryFn: fetchStalls, enabled: isSupabaseConfigured });
@@ -682,6 +806,7 @@ export function AdminStallsPage() {
   const [editId, setEditId] = useState<string | null>(null);
   const [form, setForm] = useState({ sectionId: "", stallNumber: "", stallType: "", monthlyRate: "0", status: "Available", notes: "" });
   const [view, setView] = useState<"map" | "list">("map");
+  const paged = usePagination(data?.rows ?? []);
 
   const openCreate = () => {
     setEditId(null);
@@ -706,7 +831,7 @@ export function AdminStallsPage() {
       toast.success("Stall saved.");
       setModal(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const remove = useMutation({
@@ -716,26 +841,14 @@ export function AdminStallsPage() {
       toast.success("Stall deleted.");
       setModal(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <h2 style={{ fontSize: "22px", fontWeight: 700, color: "#1e3a8a", margin: 0 }}>INTERACTIVE STALL MAP</h2>
+        <h2 style={{ fontSize: "22px", fontWeight: 700, color: "#1e3a8a", margin: 0 }}>{embedded ? "MARKET BLOCKS & STALL CATEGORIES" : "MARKET STALL MAP"}</h2>
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <span style={{ width: 14, height: 14, borderRadius: 3, background: "#16a34a", display: "inline-block" }} />
-            <span style={{ fontSize: "13px", color: "#374151" }}>Available</span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <span style={{ width: 14, height: 14, borderRadius: 3, background: "#ef4444", display: "inline-block" }} />
-            <span style={{ fontSize: "13px", color: "#374151" }}>Occupied</span>
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-            <span style={{ width: 14, height: 14, borderRadius: 3, background: "#f59e0b", display: "inline-block" }} />
-            <span style={{ fontSize: "13px", color: "#374151" }}>Maintenance</span>
-          </div>
           <div style={{ display: "flex", borderRadius: "6px", overflow: "hidden", border: "1px solid #d1d5db" }}>
             <button onClick={() => setView("map")} style={{ padding: "6px 14px", fontSize: "13px", fontWeight: 500, background: view === "map" ? "#1e3a8a" : "#fff", color: view === "map" ? "#fff" : "#374151", border: "none", cursor: "pointer" }} type="button">Map</button>
             <button onClick={() => setView("list")} style={{ padding: "6px 14px", fontSize: "13px", fontWeight: 500, background: view === "list" ? "#1e3a8a" : "#fff", color: view === "list" ? "#fff" : "#374151", border: "none", cursor: "pointer" }} type="button">List</button>
@@ -744,7 +857,7 @@ export function AdminStallsPage() {
         </div>
       </div>
       {isPending ? <LoadingCard message="Loading stalls..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <>
           {view === "map" ? (
@@ -752,8 +865,9 @@ export function AdminStallsPage() {
               <StallHeatMap onEdit={openEdit} stalls={data.rows} />
             </div>
           ) : (
+            <>
             <MockupTable head={["STALL", "TYPE", "SECTION", "MONTHLY RATE", "STATUS", "NOTES", "ACTIONS"]}>
-              {data.rows.map((item) => (
+              {paged.rows.map((item) => (
                 <MockupTr key={item.id}>
                   <MockupTd><span style={{ fontWeight: 600 }}>{item.stall}</span></MockupTd>
                   <MockupTd style={{ color: "#6b7280" }}>{item.type}</MockupTd>
@@ -770,6 +884,8 @@ export function AdminStallsPage() {
                 </MockupTr>
               ))}
             </MockupTable>
+            <Pagination {...paged.pager} />
+            </>
           )}
         </>
       ) : null}
@@ -783,7 +899,14 @@ export function AdminStallsPage() {
               </Select>
             </Field>
             <Field label="Stall number"><Input onChange={(e) => setForm((c) => ({ ...c, stallNumber: e.target.value }))} value={form.stallNumber} /></Field>
-            <Field label="Stall type"><Input onChange={(e) => setForm((c) => ({ ...c, stallType: e.target.value }))} value={form.stallType} /></Field>
+            <Field label="Stall type">
+              <Select onChange={(e) => setForm((c) => ({ ...c, stallType: e.target.value }))} value={form.stallType}>
+                <option>General Merchandise</option>
+                <option>Fish</option>
+                <option>Meat</option>
+                <option>Produce</option>
+              </Select>
+            </Field>
             <Field label="Monthly rate"><Input onChange={(e) => setForm((c) => ({ ...c, monthlyRate: e.target.value }))} type="number" value={form.monthlyRate} /></Field>
             <Field label="Status">
               <Select onChange={(e) => setForm((c) => ({ ...c, status: e.target.value }))} value={form.status}>
@@ -812,183 +935,24 @@ export function AdminStallsPage() {
   );
 }
 
-// ─── Assignments ──────────────────────────────────────────────────────────────
-
-export function AdminAssignmentsPage() {
-  const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const { data: assignments = [], isPending, error } = useQuery({ queryKey: queryKeys.assignments, queryFn: fetchAssignments, enabled: isSupabaseConfigured });
-  const { data: applications } = useQuery({ queryKey: queryKeys.applications, queryFn: fetchApplications, enabled: isSupabaseConfigured });
-  const { data: stallOptions = [] } = useQuery({ queryKey: queryKeys.stallOptions, queryFn: () => fetchStallOptions(["available", "reserved"]), enabled: isSupabaseConfigured });
-  const approvedApplications = (applications?.rows ?? []).filter((item) => item.status === "Approved");
-  const [showModal, setShowModal] = useState(false);
-  const [form, setForm] = useState({ applicationId: "", stallId: "", startDate: todayIso(), endDate: "", monthlyRate: "1250" });
-
-  const assign = useMutation({
-    mutationFn: async () => createAssignment(user!.id, { applicationId: form.applicationId, stallId: form.stallId, startDate: form.startDate, endDate: form.endDate, monthlyRate: Number(form.monthlyRate) }),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.assignments }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.applications }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.stalls }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.leases }),
-      ]);
-      toast.success("Assignment created.");
-      setShowModal(false);
-      setForm({ applicationId: "", stallId: "", startDate: todayIso(), endDate: "", monthlyRate: "1250" });
-    },
-    onError: (e) => toast.error(String(e)),
-  });
-
-  return (
-    <div className="space-y-6">
-      <PageHeader
-        action={<Button onClick={() => setShowModal(true)} variant="secondary"><MapPinned className="mr-2 h-4 w-4" />Create assignment</Button>}
-        description="Link approved applicants to stalls and create active lease assignments."
-        eyebrow="Admin module"
-        title="Stall assignments"
-      />
-      {isPending ? <LoadingCard message="Loading assignments..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
-      <Tbl head={["Vendor", "Stall", "Start date", "End date", "Status"]}>
-        {assignments.map((item) => (
-          <Tr key={item.leaseId}>
-            <Td><span className="font-medium text-foreground">{item.vendor}</span></Td>
-            <Td>{item.stall}</Td>
-            <Td className="text-muted-foreground">{item.startDate}</Td>
-            <Td className="text-muted-foreground">{item.endDate}</Td>
-            <Td><StatusBadge status={item.status} /></Td>
-          </Tr>
-        ))}
-      </Tbl>
-
-      {showModal ? (
-        <Modal onClose={() => setShowModal(false)} title="Create assignment">
-          <Field label="Approved application">
-            <Select onChange={(e) => setForm((c) => ({ ...c, applicationId: e.target.value }))} value={form.applicationId}>
-              <option value="">Select application</option>
-              {approvedApplications.map((item) => <option key={item.id} value={item.id}>{item.vendorName} — {item.businessType}</option>)}
-            </Select>
-          </Field>
-          <Field label="Available stall">
-            <Select onChange={(e) => setForm((c) => ({ ...c, stallId: e.target.value }))} value={form.stallId}>
-              <option value="">Select stall</option>
-              {stallOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-            </Select>
-          </Field>
-          <FormGrid>
-            <Field label="Start date"><Input onChange={(e) => setForm((c) => ({ ...c, startDate: e.target.value }))} type="date" value={form.startDate} /></Field>
-            <Field label="End date"><Input onChange={(e) => setForm((c) => ({ ...c, endDate: e.target.value }))} type="date" value={form.endDate} /></Field>
-            <Field label="Monthly rate"><Input onChange={(e) => setForm((c) => ({ ...c, monthlyRate: e.target.value }))} type="number" value={form.monthlyRate} /></Field>
-          </FormGrid>
-          <ModalFooter>
-            <Button disabled={!form.applicationId || !form.stallId || assign.isPending} onClick={() => assign.mutate()}>
-              <MapPinned className="mr-2 h-4 w-4" />Create assignment
-            </Button>
-            <Button onClick={() => setShowModal(false)} variant="ghost">Cancel</Button>
-          </ModalFooter>
-        </Modal>
-      ) : null}
-    </div>
-  );
-}
-
-// ─── Leases ───────────────────────────────────────────────────────────────────
-
-export function AdminLeasesPage() {
-  const queryClient = useQueryClient();
-  const { user } = useAuth();
-  const { data, isPending, error } = useQuery({ queryKey: queryKeys.leases, queryFn: fetchLeases, enabled: isSupabaseConfigured });
-  const [editId, setEditId] = useState<string | null>(null);
-  const [form, setForm] = useState({ endDate: "", monthlyRate: "0", status: "Active", renewalStatus: "Not Due" });
-
-  const selected = data?.rows.find((r) => r.id === editId);
-
-  const openEdit = (id: string) => {
-    const lease = data?.rows.find((r) => r.id === id);
-    if (!lease) return;
-    setEditId(id);
-    setForm({ endDate: lease.leaseEndIso, monthlyRate: String(lease.monthlyRate), status: lease.status, renewalStatus: lease.renewalStatus });
-  };
-
-  const save = useMutation({
-    mutationFn: async () => updateLease(user!.id, { leaseId: editId!, endDate: form.endDate, monthlyRate: Number(form.monthlyRate), status: form.status, renewalStatus: form.renewalStatus }),
-    onSuccess: async () => {
-      await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.leases }), queryClient.invalidateQueries({ queryKey: queryKeys.assignments }), queryClient.invalidateQueries({ queryKey: queryKeys.stalls })]);
-      toast.success("Lease updated.");
-      setEditId(null);
-    },
-    onError: (e) => toast.error(String(e)),
-  });
-
-  return (
-    <div className="space-y-6">
-      <PageHeader description="Monitor active contracts, renewal states, and lease lifecycle changes." eyebrow="Admin module" title="Lease and renewal tracker" />
-      {isPending ? <LoadingCard message="Loading leases..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
-      {data ? (
-        <>
-          <SummaryGrid summary={data.summary} />
-          <Tbl head={["Vendor", "Stall", "Lease end", "Monthly rate", "Status", "Renewal", "Actions"]}>
-            {data.rows.map((item) => (
-              <Tr key={item.id}>
-                <Td><span className="font-medium text-foreground">{item.vendor}</span></Td>
-                <Td>{item.stall}</Td>
-                <Td className="text-muted-foreground">{item.leaseEnd}</Td>
-                <Td>{formatCurrency(item.monthlyRate)}</Td>
-                <Td><StatusBadge status={item.status} /></Td>
-                <Td><StatusBadge status={item.renewalStatus} /></Td>
-                <Td>
-                  <Button onClick={() => openEdit(item.id)} size="sm" variant="outline"><PencilLine className="mr-2 h-3 w-3" />Edit</Button>
-                </Td>
-              </Tr>
-            ))}
-          </Tbl>
-        </>
-      ) : null}
-
-      {editId && selected ? (
-        <Modal onClose={() => setEditId(null)} title={`Edit lease — ${selected.vendor}`}>
-          <FormGrid>
-            <Field label="End date"><Input onChange={(e) => setForm((c) => ({ ...c, endDate: e.target.value }))} type="date" value={form.endDate} /></Field>
-            <Field label="Monthly rate"><Input onChange={(e) => setForm((c) => ({ ...c, monthlyRate: e.target.value }))} type="number" value={form.monthlyRate} /></Field>
-            <Field label="Status">
-              <Select onChange={(e) => setForm((c) => ({ ...c, status: e.target.value }))} value={form.status}>
-                <option>Draft</option><option>Active</option><option>Expired</option><option>Terminated</option>
-              </Select>
-            </Field>
-            <Field label="Renewal status">
-              <Select onChange={(e) => setForm((c) => ({ ...c, renewalStatus: e.target.value }))} value={form.renewalStatus}>
-                <option>Not Due</option><option>Due Soon</option><option>In Progress</option><option>Renewed</option><option>Expired</option>
-              </Select>
-            </Field>
-          </FormGrid>
-          <ModalFooter>
-            <Button disabled={save.isPending} onClick={() => save.mutate()}><ClipboardCheck className="mr-2 h-4 w-4" />Save lease</Button>
-            <Button onClick={() => setEditId(null)} variant="ghost">Cancel</Button>
-          </ModalFooter>
-        </Modal>
-      ) : null}
-    </div>
-  );
-}
-
 // ─── Billing ──────────────────────────────────────────────────────────────────
 
 export function AdminBillingPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
   const { data, isPending, error } = useQuery({ queryKey: queryKeys.billings, queryFn: fetchBillings, enabled: isSupabaseConfigured });
-  const { data: leaseOptions = [] } = useQuery({ queryKey: queryKeys.leaseOptions, queryFn: fetchLeaseOptions, enabled: isSupabaseConfigured });
   const [editId, setEditId] = useState<string | null>(null);
   const [showModal, setShowModal] = useState(false);
-  const [form, setForm] = useState({ leaseId: "", billingMonth: todayIso(), amountDue: "0", dueDate: todayIso(), penalties: "0", notes: "" });
+  const { data: vendors = [] } = useQuery({ queryKey: queryKeys.vendorOptions, queryFn: fetchVendorOptions, enabled: isSupabaseConfigured });
+  const { data: vendorLeaseRates = {} } = useQuery({ queryKey: ["admin-vendor-lease-rates"], queryFn: fetchVendorLeaseRates, enabled: isSupabaseConfigured });
+  const [form, setForm] = useState({ vendorId: "", billingMonth: todayIso(), dueDate: todayIso(), notes: "" });
 
   const selected = data?.rows.find((r) => r.id === editId);
+  const paged = usePagination(data?.rows ?? []);
 
   const openCreate = () => {
     setEditId(null);
-    setForm({ leaseId: "", billingMonth: todayIso(), amountDue: "0", dueDate: todayIso(), penalties: "0", notes: "" });
+    setForm({ vendorId: "", billingMonth: todayIso(), dueDate: todayIso(), notes: "" });
     setShowModal(true);
   };
 
@@ -996,21 +960,21 @@ export function AdminBillingPage() {
     const b = data?.rows.find((r) => r.id === id);
     if (!b) return;
     setEditId(id);
-    setForm({ leaseId: b.leaseId, billingMonth: b.billingMonthIso, amountDue: String(b.amountDue), dueDate: b.dueDateIso, penalties: String(b.penalties), notes: b.notes });
+    setForm({ vendorId: b.vendorId, billingMonth: b.billingMonthIso, dueDate: b.dueDateIso, notes: b.notes });
     setShowModal(true);
   };
 
   const save = useMutation({
     mutationFn: async () =>
       editId
-        ? updateBilling(user!.id, { billingId: editId, billingMonth: form.billingMonth, amountDue: Number(form.amountDue), dueDate: form.dueDate, penalties: Number(form.penalties), notes: form.notes })
-        : createBilling(user!.id, { leaseId: form.leaseId, billingMonth: form.billingMonth, amountDue: Number(form.amountDue), dueDate: form.dueDate, penalties: Number(form.penalties), notes: form.notes }),
+        ? updateBilling(user!.id, { billingId: editId, billingMonth: form.billingMonth, dueDate: form.dueDate, notes: form.notes })
+        : createBilling(user!.id, { vendorId: form.vendorId, billingMonth: form.billingMonth, dueDate: form.dueDate, notes: form.notes }),
     onSuccess: async () => {
       await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.billings }), queryClient.invalidateQueries({ queryKey: queryKeys.dashboard })]);
       toast.success(editId ? "Billing updated." : "Billing created.");
       setShowModal(false);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
@@ -1022,12 +986,12 @@ export function AdminBillingPage() {
         title="Billing monitor"
       />
       {isPending ? <LoadingCard message="Loading billing records..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <>
           <SummaryGrid summary={data.summary} />
           <Tbl head={["Vendor", "Stall", "Billing month", "Amount due", "Penalties", "Due date", "Status", "Actions"]}>
-            {data.rows.map((item) => (
+            {paged.rows.map((item) => (
               <Tr key={item.id}>
                 <Td><span className="font-medium text-foreground">{item.vendor}</span></Td>
                 <Td>{item.stall}</Td>
@@ -1042,26 +1006,35 @@ export function AdminBillingPage() {
               </Tr>
             ))}
           </Tbl>
+          <Pagination {...paged.pager} />
         </>
       ) : null}
 
       {showModal ? (
         <Modal onClose={() => setShowModal(false)} title={editId ? "Edit billing" : "Create billing"}>
-          <Field label="Lease">
-            <Select disabled={Boolean(editId)} onChange={(e) => setForm((c) => ({ ...c, leaseId: e.target.value }))} value={form.leaseId}>
-              <option value="">Select lease</option>
-              {leaseOptions.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-            </Select>
-          </Field>
+          {!editId && (
+            <Field label="Vendor">
+              <Select
+                onChange={(e) => {
+                  const vendorId = e.target.value;
+                  setForm((c) => ({ ...c, vendorId }));
+                }}
+                value={form.vendorId}
+              >
+                <option value="">Select vendor</option>
+                {(vendors as AdminOption[]).map((v) => <option key={v.value} value={v.value}>{v.label}</option>)}
+              </Select>
+            </Field>
+          )}
           <FormGrid>
             <Field label="Billing month"><Input onChange={(e) => setForm((c) => ({ ...c, billingMonth: e.target.value }))} type="date" value={form.billingMonth} /></Field>
             <Field label="Due date"><Input onChange={(e) => setForm((c) => ({ ...c, dueDate: e.target.value }))} type="date" value={form.dueDate} /></Field>
-            <Field label="Amount due"><Input onChange={(e) => setForm((c) => ({ ...c, amountDue: e.target.value }))} type="number" value={form.amountDue} /></Field>
-            <Field label="Penalties"><Input onChange={(e) => setForm((c) => ({ ...c, penalties: e.target.value }))} type="number" value={form.penalties} /></Field>
+            <Field label="Base rent"><Input disabled value={editId ? formatCurrency(selected?.baseAmount ?? 0) : formatCurrency((vendorLeaseRates as Record<string, number | null>)[form.vendorId] ?? 0)} /></Field>
+            <Field label="Amount due"><Input disabled value={editId ? formatCurrency(selected?.amountDue ?? 0) : "Calculated after creation"} /></Field>
           </FormGrid>
           <Field label="Notes"><Textarea onChange={(e) => setForm((c) => ({ ...c, notes: e.target.value }))} rows={3} value={form.notes} /></Field>
           <ModalFooter>
-            <Button disabled={save.isPending} onClick={() => save.mutate()}><WalletCards className="mr-2 h-4 w-4" />{editId ? "Save billing" : "Create billing"}</Button>
+            <Button disabled={save.isPending || (!editId && !form.vendorId)} onClick={() => save.mutate()}><WalletCards className="mr-2 h-4 w-4" />{editId ? "Save billing" : "Create billing"}</Button>
             <Button onClick={() => setShowModal(false)} variant="ghost">Cancel</Button>
           </ModalFooter>
         </Modal>
@@ -1075,10 +1048,28 @@ export function AdminBillingPage() {
 export function AdminPaymentsPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
-  const { data, isPending, error } = useQuery({ queryKey: queryKeys.payments, queryFn: fetchPayments, enabled: isSupabaseConfigured });
-  const { data: billingRows } = useQuery({ queryKey: queryKeys.billings, queryFn: fetchBillings, enabled: isSupabaseConfigured });
+  const { data: billingData, isPending, error } = useQuery({ queryKey: queryKeys.billings, queryFn: fetchBillings, enabled: isSupabaseConfigured });
+  const { data: paymentData } = useQuery({ queryKey: queryKeys.payments, queryFn: fetchPayments, enabled: isSupabaseConfigured });
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState({ billingId: "", amount: "0", paymentDate: todayIso(), method: "Cash", receiptNumber: "", notes: "" });
+
+  const billingRows = billingData?.rows ?? [];
+  const paymentRows = paymentData?.rows ?? [];
+  const pagedPayments = usePagination(paymentRows);
+  const pagedBillings = usePagination(billingRows);
+
+  const lastPaymentByBillingId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of paymentRows) {
+      if (!map.has(p.billingId)) map.set(p.billingId, p.paymentDate);
+    }
+    return map;
+  }, [paymentRows]);
+
+  const openRecordModal = (billingId = "", remaining = 0) => {
+    setForm({ billingId, amount: remaining > 0 ? String(remaining) : "0", paymentDate: todayIso(), method: "Cash", receiptNumber: "", notes: "" });
+    setShowModal(true);
+  };
 
   const save = useMutation({
     mutationFn: async () => createPayment(user!.id, { billingId: form.billingId, amount: Number(form.amount), paymentDate: form.paymentDate, method: form.method, receiptNumber: form.receiptNumber, notes: form.notes }),
@@ -1086,40 +1077,128 @@ export function AdminPaymentsPage() {
       await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.payments }), queryClient.invalidateQueries({ queryKey: queryKeys.billings })]);
       toast.success("Payment recorded.");
       setShowModal(false);
-      setForm({ billingId: "", amount: "0", paymentDate: todayIso(), method: "Cash", receiptNumber: "", notes: "" });
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
+
+  const review = useMutation({
+    mutationFn: async ({ groupId, status }: { groupId: string; status: "verified" | "rejected" }) =>
+      reviewPayment(user!.id, groupId, status),
+    onSuccess: async () => {
+      await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.payments }), queryClient.invalidateQueries({ queryKey: queryKeys.billings })]);
+      toast.success("Payment review saved.");
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+
+  const unpaidCount = billingRows.filter((r) => r.status === "Unpaid" || r.status === "Overdue").length;
+  const partialCount = billingRows.filter((r) => r.status === "Partial").length;
+  const totalOutstanding = billingRows.reduce((sum, r) => sum + Math.max(r.amountDue - r.amountPaid, 0), 0);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
-      <h2 style={{ fontSize: "22px", fontWeight: 700, color: "#1e3a8a", margin: 0 }}>PAYMENT MONITORING</h2>
-      {isPending ? <LoadingCard message="Loading payments..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
-      {data ? (
-        <MockupTable head={["STALL #", "VENDOR", "AMOUNT", "LAST PAYMENT", "NEXT DUE", "STATUS", "ACTIONS"]}>
-          {data.rows.map((item) => (
-            <MockupTr key={item.id}>
-              <MockupTd><span style={{ fontWeight: 600 }}>{item.vendor.split(" ")[0] || "—"}</span></MockupTd>
-              <MockupTd>{item.vendor}</MockupTd>
-              <MockupTd style={{ fontWeight: 600 }}>{formatCurrency(item.amount)}</MockupTd>
-              <MockupTd style={{ color: "#6b7280" }}>{item.paymentDate}</MockupTd>
-              <MockupTd style={{ color: "#6b7280" }}>{item.paymentDate}</MockupTd>
-              <MockupTd><PaymentStatusBadge status={item.method === "Cash" || item.method === "GCash" || item.method === "Bank Transfer" ? "Paid" : item.method} /></MockupTd>
-              <MockupTd>
-                <button onClick={() => setShowModal(true)} style={{ background: "none", border: "none", color: "#16a34a", fontWeight: 600, cursor: "pointer", fontSize: "14px", padding: 0 }} type="button">Mark Paid</button>
-              </MockupTd>
-            </MockupTr>
-          ))}
-        </MockupTable>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <h2 style={{ fontSize: "22px", fontWeight: 700, color: "#1e3a8a", margin: 0 }}>PAYMENT MONITORING</h2>
+        <Button onClick={() => openRecordModal()}><WalletCards className="mr-2 h-4 w-4" />Record Payment</Button>
+      </div>
+
+      {billingRows.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "16px" }}>
+          <PaymentSummaryCard label="Total Outstanding" value={formatCurrency(totalOutstanding)} color="#dc2626" />
+          <PaymentSummaryCard label="Unpaid / Overdue" value={String(unpaidCount)} color="#b45309" />
+          <PaymentSummaryCard label="Partial Payments" value={String(partialCount)} color="#1d4ed8" />
+        </div>
+      )}
+
+      {paymentRows.length > 0 ? (
+        <div className="space-y-3">
+          <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Payment records and submissions</h3>
+          <Tbl head={["Reference", "Vendor", "Date", "Amount", "Method", "Status", "Proof", "Review"]}>
+            {pagedPayments.rows.map((item) => (
+              <Tr key={item.id}>
+                <Td>{item.internalReference}</Td>
+                <Td>{item.vendor}</Td>
+                <Td>{item.paymentDate}</Td>
+                <Td>{formatCurrency(item.amount)}</Td>
+                <Td>{item.method}{item.receipt !== "-" ? ` · ${item.receipt}` : ""}</Td>
+                <Td><StatusBadge status={item.verificationStatus} /></Td>
+                <Td>{item.proofUrl ? <a className="inline-flex items-center gap-1 text-primary underline" href={item.proofUrl} rel="noreferrer" target="_blank">View <ExternalLink className="h-3 w-3" /></a> : "—"}</Td>
+                <Td>
+                  {item.verificationStatus === "Pending" ? (
+                    <div className="flex gap-2">
+                      <Button disabled={review.isPending} onClick={() => review.mutate({ groupId: item.paymentGroupId, status: "verified" })} size="sm">Verify</Button>
+                      <Button disabled={review.isPending} onClick={() => review.mutate({ groupId: item.paymentGroupId, status: "rejected" })} size="sm" variant="destructive">Reject</Button>
+                    </div>
+                  ) : "—"}
+                </Td>
+              </Tr>
+            ))}
+          </Tbl>
+          <Pagination {...pagedPayments.pager} />
+        </div>
       ) : null}
 
+      {isPending ? <LoadingCard message="Loading payment records..." /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
+
+      {!isPending && !error && billingRows.length === 0 && (
+        <div style={{ textAlign: "center", padding: "60px 0", color: "#9ca3af" }}>
+          <p style={{ fontSize: "16px", fontWeight: 600 }}>No billing records found</p>
+          <p style={{ fontSize: "13px", marginTop: 4 }}>Create billing records first to monitor payments.</p>
+        </div>
+      )}
+
+      {billingRows.length > 0 && (
+        <MockupTable head={["STALL #", "VENDOR", "AMOUNT DUE", "LAST PAYMENT", "DUE DATE", "STATUS", "ACTIONS"]}>
+          {pagedBillings.rows.map((item) => {
+            const remaining = Math.max(item.amountDue - item.amountPaid, 0);
+            const lastPaid = lastPaymentByBillingId.get(item.id) ?? "—";
+            const isPaidOff = item.status === "Paid";
+            return (
+              <MockupTr key={item.id}>
+                <MockupTd><span style={{ fontWeight: 600 }}>{item.stall}</span></MockupTd>
+                <MockupTd>{item.vendor}</MockupTd>
+                <MockupTd style={{ fontWeight: 600 }}>
+                  {formatCurrency(item.amountDue)}
+                  {item.amountPaid > 0 && !isPaidOff && (
+                    <span style={{ fontSize: "11px", color: "#6b7280", marginLeft: 6 }}>(₱{remaining.toLocaleString()} left)</span>
+                  )}
+                </MockupTd>
+                <MockupTd style={{ color: "#6b7280" }}>{lastPaid}</MockupTd>
+                <MockupTd style={{ color: item.status === "Overdue" ? "#dc2626" : "#6b7280" }}>{item.dueDate}</MockupTd>
+                <MockupTd><PaymentStatusBadge status={item.status} /></MockupTd>
+                <MockupTd>
+                  {!isPaidOff ? (
+                    <button
+                      onClick={() => openRecordModal(item.id, remaining)}
+                      style={{ background: "none", border: "none", color: "#16a34a", fontWeight: 600, cursor: "pointer", fontSize: "14px", padding: 0 }}
+                      type="button"
+                    >
+                      Mark Paid
+                    </button>
+                  ) : (
+                    <span style={{ color: "#9ca3af", fontSize: "13px" }}>Paid</span>
+                  )}
+                </MockupTd>
+              </MockupTr>
+            );
+          })}
+        </MockupTable>
+      )}
+      <Pagination {...pagedBillings.pager} />
+
       {showModal ? (
-        <Modal onClose={() => setShowModal(false)} title="Record payment">
+        <Modal onClose={() => setShowModal(false)} title="Record Payment">
           <Field label="Billing record">
-            <Select onChange={(e) => setForm((c) => ({ ...c, billingId: e.target.value }))} value={form.billingId}>
+            <Select onChange={(e) => {
+              const selected = billingRows.find((r) => r.id === e.target.value);
+              const rem = selected ? Math.max(selected.amountDue - selected.amountPaid, 0) : 0;
+              setForm((c) => ({ ...c, billingId: e.target.value, amount: rem > 0 ? String(rem) : c.amount }));
+            }} value={form.billingId}>
               <option value="">Select billing</option>
-              {(billingRows?.rows ?? []).map((item) => <option key={item.id} value={item.id}>{item.vendor} — {item.billingMonth}</option>)}
+              {billingRows.filter((r) => r.status !== "Paid").map((item) => (
+                <option key={item.id} value={item.id}>{item.vendor} — {item.stall} — {item.billingMonth}</option>
+              ))}
             </Select>
           </Field>
           <FormGrid>
@@ -1134,7 +1213,9 @@ export function AdminPaymentsPage() {
           </FormGrid>
           <Field label="Notes"><Textarea onChange={(e) => setForm((c) => ({ ...c, notes: e.target.value }))} rows={3} value={form.notes} /></Field>
           <ModalFooter>
-            <Button disabled={!form.billingId || save.isPending} onClick={() => save.mutate()}><WalletCards className="mr-2 h-4 w-4" />Record payment</Button>
+            <Button disabled={!form.billingId || !form.amount || Number(form.amount) <= 0 || (form.method === "GCash" && !form.receiptNumber.trim()) || save.isPending} onClick={() => save.mutate()}>
+              <WalletCards className="mr-2 h-4 w-4" />Record Payment
+            </Button>
             <Button onClick={() => setShowModal(false)} variant="ghost">Cancel</Button>
           </ModalFooter>
         </Modal>
@@ -1154,6 +1235,7 @@ export function AdminViolationsPage() {
   const [modal, setModal] = useState<"form" | "delete" | null>(null);
   const [editId, setEditId] = useState<string | null>(null);
   const [form, setForm] = useState({ vendorId: "", stallId: "", category: "", description: "", violationDate: todayIso(), penaltyAmount: "0", actionTaken: "", status: "Open" });
+  const paged = usePagination(data?.rows ?? []);
 
   const openCreate = () => {
     setEditId(null);
@@ -1174,21 +1256,21 @@ export function AdminViolationsPage() {
   const save = useMutation({
     mutationFn: async () => saveViolation(user!.id, { violationId: editId || undefined, vendorId: form.vendorId, stallId: form.stallId || undefined, category: form.category, description: form.description, violationDate: form.violationDate, penaltyAmount: Number(form.penaltyAmount), actionTaken: form.actionTaken, status: form.status }),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.violations });
+      await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.violations }), queryClient.invalidateQueries({ queryKey: queryKeys.billings })]);
       toast.success(editId ? "Violation updated." : "Violation recorded.");
       setModal(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const remove = useMutation({
     mutationFn: async () => deleteViolation(user!.id, editId!),
     onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: queryKeys.violations });
+      await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.violations }), queryClient.invalidateQueries({ queryKey: queryKeys.billings })]);
       toast.success("Violation deleted.");
       setModal(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
@@ -1200,12 +1282,12 @@ export function AdminViolationsPage() {
         title="Violation tracking"
       />
       {isPending ? <LoadingCard message="Loading violations..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <>
           <SummaryGrid summary={data.summary} />
           <Tbl head={["Vendor", "Category", "Date", "Penalty", "Status", "Actions"]}>
-            {data.rows.map((item) => (
+            {paged.rows.map((item) => (
               <Tr key={item.id}>
                 <Td><span className="font-medium text-foreground">{item.vendor}</span></Td>
                 <Td>{item.category}</Td>
@@ -1221,6 +1303,7 @@ export function AdminViolationsPage() {
               </Tr>
             ))}
           </Tbl>
+          <Pagination {...paged.pager} />
         </>
       ) : null}
 
@@ -1286,6 +1369,29 @@ export function AdminReportsPage() {
     [stalls?.rows],
   );
 
+  const occupancyBySection = useMemo(
+    () => sectionNames.map((section) => {
+      const rows = (stalls?.rows ?? []).filter((item) => item.section === section);
+      return {
+        section,
+        occupied: rows.filter((item) => item.status === "Occupied").length,
+        available: rows.filter((item) => item.status === "Available").length,
+      };
+    }),
+    [sectionNames, stalls?.rows],
+  );
+
+  const stallTypeCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of stalls?.rows ?? []) {
+      const type = item.type?.trim() || "Unspecified";
+      counts.set(type, (counts.get(type) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((left, right) => right[1] - left[1]);
+  }, [stalls?.rows]);
+
+  const paged = usePagination(data?.rows ?? []);
+
   const exportCsv = () => {
     if (!data) return;
     const headers = Object.keys(data.rows[0] ?? {});
@@ -1305,19 +1411,22 @@ export function AdminReportsPage() {
       <ReportFilters onChange={(field, value) => setFilters((c) => ({ ...c, [field]: value }))} onGenerate={() => void refetch()} sections={sectionNames} values={filters} />
 
       {isPending ? <LoadingCard message="Loading reports..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <>
           {/* Stall Occupancy Overview card */}
-          <div style={{ background: "#fff", borderRadius: "12px", border: "1px solid #e5e7eb", padding: "24px" }}>
+          <div className="print:hidden" style={{ background: "#fff", borderRadius: "12px", border: "1px solid #e5e7eb", padding: "24px" }}>
             <p style={{ fontWeight: 700, color: "#111827", fontSize: "14px", textTransform: "uppercase", letterSpacing: "0.04em", marginTop: 0, marginBottom: "16px" }}>STALL OCCUPANCY OVERVIEW</p>
             <div style={{ height: "200px", marginBottom: "16px" }}>
               <Bar
                 data={{
-                  labels: sectionNames.filter((s) => s !== "All sections"),
-                  datasets: [{ label: "Stalls", data: sectionNames.filter((s) => s !== "All sections").map(() => Math.floor(Math.random() * 50 + 10)), backgroundColor: "#1e3a8a", borderRadius: 4 }],
+                  labels: occupancyBySection.map((item) => item.section),
+                  datasets: [
+                    { label: "Occupied", data: occupancyBySection.map((item) => item.occupied), backgroundColor: "#1e3a8a", borderRadius: 4 },
+                    { label: "Available", data: occupancyBySection.map((item) => item.available), backgroundColor: "#16a34a", borderRadius: 4 },
+                  ],
                 }}
-                options={{ maintainAspectRatio: false, plugins: { legend: { display: false } }, responsive: true }}
+                options={{ maintainAspectRatio: false, plugins: { legend: { position: "bottom" } }, responsive: true }}
               />
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "24px", borderTop: "1px solid #e5e7eb", paddingTop: "16px" }}>
@@ -1331,7 +1440,7 @@ export function AdminReportsPage() {
           </div>
 
           {/* Revenue Summary + Stall Type Breakdown */}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
+          <div className="print:!hidden" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "16px" }}>
             <div style={{ background: "#fff", borderRadius: "12px", border: "1px solid #e5e7eb", padding: "24px" }}>
               <p style={{ fontWeight: 700, color: "#111827", fontSize: "14px", textTransform: "uppercase", letterSpacing: "0.04em", marginTop: 0, marginBottom: "16px" }}>REVENUE SUMMARY</p>
               {data.summary.map((item) => (
@@ -1343,13 +1452,26 @@ export function AdminReportsPage() {
             </div>
             <div style={{ background: "#fff", borderRadius: "12px", border: "1px solid #e5e7eb", padding: "24px" }}>
               <p style={{ fontWeight: 700, color: "#111827", fontSize: "14px", textTransform: "uppercase", letterSpacing: "0.04em", marginTop: 0, marginBottom: "16px" }}>STALL TYPE BREAKDOWN</p>
-              <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", borderBottom: "1px solid #f3f4f6" }}><span style={{ fontSize: "14px", color: "#374151" }}>Indoor Stalls:</span><span style={{ fontSize: "14px", fontWeight: 700, color: "#1e3a8a" }}>—</span></div>
-              <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", borderBottom: "1px solid #f3f4f6" }}><span style={{ fontSize: "14px", color: "#374151" }}>Outdoor Stalls:</span><span style={{ fontSize: "14px", fontWeight: 700, color: "#1e3a8a" }}>—</span></div>
-              <div style={{ display: "flex", justifyContent: "space-between", padding: "10px 0" }}><span style={{ fontSize: "14px", color: "#374151" }}>Kiosks:</span><span style={{ fontSize: "14px", fontWeight: 700, color: "#1e3a8a" }}>—</span></div>
+              {stallTypeCounts.length === 0 ? <p style={{ fontSize: "14px", color: "#9ca3af", margin: 0 }}>No stall records.</p> : null}
+              {stallTypeCounts.map(([type, count]) => (
+                <div key={type} style={{ display: "flex", justifyContent: "space-between", padding: "10px 0", borderBottom: "1px solid #f3f4f6" }}><span style={{ fontSize: "14px", color: "#374151" }}>{type}:</span><span style={{ fontSize: "14px", fontWeight: 700, color: "#1e3a8a" }}>{count}</span></div>
+              ))}
             </div>
           </div>
 
-          <div style={{ display: "flex", gap: "12px", justifyContent: "flex-end" }}>
+          <Tbl head={["Reference", "Date", "Billing month", "Vendor", "Block", "Stall", "Amount", "Method", "External ref.", "Status"]}>
+            {paged.rows.map((row) => (
+              <Tr key={`${row.payment_reference}-${row.billing_month}`}>
+                <Td>{row.payment_reference}</Td><Td>{row.payment_date}</Td><Td>{row.billing_month}</Td>
+                <Td>{row.vendor}</Td><Td>{row.block}</Td><Td>{row.stall}</Td><Td>{row.amount}</Td>
+                <Td>{row.method}</Td><Td>{row.external_reference}</Td><Td><StatusBadge status={row.verification_status} /></Td>
+              </Tr>
+            ))}
+          </Tbl>
+          <Pagination {...paged.pager} />
+          {data.rows.length === 0 ? <p className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">No payment records match these filters.</p> : null}
+
+          <div className="print:!hidden" style={{ display: "flex", gap: "12px", justifyContent: "flex-end" }}>
             <button onClick={exportCsv} style={{ background: "#fff", border: "1px solid #d1d5db", borderRadius: "8px", padding: "8px 18px", fontSize: "13px", fontWeight: 600, cursor: "pointer", color: "#374151", display: "flex", alignItems: "center", gap: "6px" }} type="button">
               <Download className="h-4 w-4" /> Export CSV
             </button>
@@ -1372,6 +1494,17 @@ export function AdminNotificationsPage() {
   const { data: users = [] } = useQuery({ queryKey: queryKeys.userOptions, queryFn: fetchUserOptions, enabled: isSupabaseConfigured });
   const [showModal, setShowModal] = useState(false);
   const [form, setForm] = useState({ userId: "", title: "", message: "", type: "info", link: "" });
+  const paged = usePagination(data ?? []);
+  const navigate = useNavigate();
+  // The applications page is closed to finance users
+  const canOpenApplications = user?.role === "super_admin" || user?.role === "admin";
+
+  const openApplication = (userId: string, link: string) => {
+    const params = new URLSearchParams({ vendor: userId });
+    const applicationId = new URLSearchParams(link.split("?")[1]).get("application");
+    if (applicationId) params.set("application", applicationId);
+    navigate(`/admin/applications?${params}`);
+  };
 
   const save = useMutation({
     mutationFn: async () => createAdminNotification(user!.id, form),
@@ -1381,7 +1514,7 @@ export function AdminNotificationsPage() {
       setShowModal(false);
       setForm({ userId: "", title: "", message: "", type: "info", link: "" });
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
@@ -1393,11 +1526,18 @@ export function AdminNotificationsPage() {
         title="Notification center"
       />
       {isPending ? <LoadingCard message="Loading notifications..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
-      <Tbl head={["Recipient", "Title", "Message", "Status", "Actions"]}>
-        {(data ?? []).map((item) => (
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
+      <Tbl head={["Date & Time", "Recipient", "Title", "Message", "Status", "Actions"]}>
+        {paged.rows.map((item) => (
           <Tr key={item.id}>
-            <Td><span className="font-medium text-foreground">{item.recipient}</span></Td>
+            <Td className="text-muted-foreground"><time dateTime={item.createdAtIso}>{item.createdAt}</time></Td>
+            <Td>
+              {canOpenApplications && /^\/vendor\/(applications|documents)/.test(item.link) ? (
+                <button className="text-left font-medium text-[#1e3a8a] hover:underline" onClick={() => openApplication(item.userId, item.link)} title="Open application" type="button">{item.recipient}</button>
+              ) : (
+                <span className="font-medium text-foreground">{item.recipient}</span>
+              )}
+            </Td>
             <Td>{item.title}</Td>
             <Td className="max-w-[260px] truncate text-muted-foreground">{item.message}</Td>
             <Td>{!item.isRead ? <Badge variant="warning">Unread</Badge> : <Badge variant="outline">Read</Badge>}</Td>
@@ -1422,6 +1562,7 @@ export function AdminNotificationsPage() {
           </Tr>
         ))}
       </Tbl>
+      <Pagination {...paged.pager} />
 
       {showModal ? (
         <Modal onClose={() => setShowModal(false)} title="Create notification">
@@ -1457,6 +1598,7 @@ export function AdminStaffPage() {
   const [form, setForm] = useState({ role: "Admin", positionTitle: "", isActive: true });
 
   const selected = data?.rows.find((r) => r.id === editId);
+  const paged = usePagination(data?.rows ?? []);
 
   const openEdit = (id: string) => {
     const s = data?.rows.find((r) => r.id === id);
@@ -1472,19 +1614,19 @@ export function AdminStaffPage() {
       toast.success("Staff record updated.");
       setEditId(null);
     },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
     <div className="space-y-6">
       <PageHeader description="Manage existing LGU staff records and route-level roles." eyebrow="Admin module" title="Staff management" />
       {isPending ? <LoadingCard message="Loading staff..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <>
           <SummaryGrid summary={data.summary} />
           <Tbl head={["Name", "Email", "Role", "Position", "Status", "Actions"]}>
-            {data.rows.map((item) => (
+            {paged.rows.map((item) => (
               <Tr key={item.id}>
                 <Td><span className="font-medium text-foreground">{item.name}</span></Td>
                 <Td className="text-muted-foreground">{item.email}</Td>
@@ -1497,6 +1639,7 @@ export function AdminStaffPage() {
               </Tr>
             ))}
           </Tbl>
+          <Pagination {...paged.pager} />
         </>
       ) : null}
 
@@ -1528,17 +1671,41 @@ export function AdminStaffPage() {
 export function AdminSettingsPage() {
   const queryClient = useQueryClient();
   const { user } = useAuth();
+  const [activeTab, setActiveTab] = useState<"configuration" | "market" | "billing" | "reports">("configuration");
   const { data, isPending, error } = useQuery({ queryKey: queryKeys.settings, queryFn: fetchSettings, enabled: isSupabaseConfigured });
   const [billing, setBilling] = useState({ billingDay: "5", penaltyAmount: "150", reminderDaysBefore: "3" });
   const [templates, setTemplates] = useState({ approval: "", rejection: "", overdue: "" });
+  const [paymentMethods, setPaymentMethods] = useState("Cash, GCash");
+  const [gcash, setGcash] = useState(() => toGcashPayment(null));
+  const [pickup, setPickup] = useState({ enabled: false, schedule: "", location: "", contact: "", instructions: "" });
   const [editDocId, setEditDocId] = useState<string | null>(null);
   const [docForm, setDocForm] = useState({ name: "", description: "", isRequired: true, hasExpiry: true, sortOrder: "0" });
+  const pagedDocs = usePagination(data?.documentRequirements ?? []);
 
   useEffect(() => {
     if (!data) return;
     setBilling({ billingDay: String(data.billingSettings.billingDay), penaltyAmount: String(data.billingSettings.penaltyAmount), reminderDaysBefore: String(data.billingSettings.reminderDaysBefore) });
     setTemplates(data.notificationTemplates);
+    setPaymentMethods(data.paymentMethods.join(", "));
+    setGcash(data.gcashPayment);
+    setPickup(data.pickupInformation);
   }, [data]);
+
+  // ponytail: the QR is saved as a data URL inside system_settings, so the size is capped.
+  // Move it to a storage bucket if it ever needs to be larger.
+  const pickQrImage = (input: HTMLInputElement) => {
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type) || file.size > 500 * 1024) {
+      toast.error("The QR code must be a PNG, JPG, or WebP image of 500 KB or smaller.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => setGcash((current) => ({ ...current, qrImage: String(reader.result) }));
+    reader.onerror = () => toast.error("Could not read the image.");
+    reader.readAsDataURL(file);
+  };
 
   const openDocEdit = (id: string) => {
     const doc = data?.documentRequirements.find((d) => d.id === id);
@@ -1558,27 +1725,56 @@ export function AdminSettingsPage() {
   const saveBilling = useMutation({
     mutationFn: async () => saveSystemSetting(user!.id, "billing_schedule", { billingDay: Number(billing.billingDay), penaltyAmount: Number(billing.penaltyAmount), reminderDaysBefore: Number(billing.reminderDaysBefore) }),
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.settings }); toast.success("Billing schedule saved."); },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   const saveTemplates = useMutation({
     mutationFn: async () => saveSystemSetting(user!.id, "notification_templates", templates),
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.settings }); toast.success("Notification templates saved."); },
-    onError: (e) => toast.error(String(e)),
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+
+  const saveOperations = useMutation({
+    mutationFn: async () => Promise.all([
+      saveSystemSetting(user!.id, "payment_methods", { methods: paymentMethods.split(",").map((item) => item.trim()).filter(Boolean) }),
+      saveSystemSetting(user!.id, "pickup_information", pickup),
+      // Keep the image itself out of the activity log
+      saveSystemSetting(user!.id, "gcash_payment", gcash, { accountName: gcash.accountName, accountNumber: gcash.accountNumber, hasQrImage: Boolean(gcash.qrImage) }),
+    ]),
+    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: queryKeys.settings }); toast.success("Payment and pickup settings saved."); },
+    onError: (e) => toast.error(getErrorMessage(e)),
   });
 
   return (
     <div className="space-y-6">
       <PageHeader description="Configure document requirements, billing cadence, and notification templates." eyebrow="Configuration" title="System settings" />
       {isPending ? <LoadingCard message="Loading settings..." /> : null}
-      {error ? <ErrorCard message={String(error)} /> : null}
+      {error ? <ErrorCard message={getErrorMessage(error)} /> : null}
       {data ? (
         <div className="space-y-6">
-          <Card>
+          <div className="flex flex-wrap gap-2 rounded-xl border border-border bg-white p-2 print:hidden">
+            {([
+              ["configuration", "Configuration"],
+              ["market", "Market & Pickup"],
+              ["billing", "Billing"],
+              ["reports", "Reports"],
+            ] as const).map(([value, label]) => (
+              <Button
+                key={value}
+                onClick={() => setActiveTab(value)}
+                variant={activeTab === value ? "default" : "ghost"}
+              >
+                {label}
+              </Button>
+            ))}
+          </div>
+
+          <div className={activeTab === "configuration" ? "space-y-6" : "hidden"}>
+            <Card>
             <CardHeader><CardTitle>Document requirements</CardTitle></CardHeader>
             <CardContent className="p-0">
               <Tbl head={["Document name", "Required", "Has expiry", "Sort order", "Actions"]}>
-                {data.documentRequirements.map((item) => (
+                {pagedDocs.rows.map((item) => (
                   <Tr key={item.id}>
                     <Td>
                       <div>
@@ -1595,10 +1791,11 @@ export function AdminSettingsPage() {
                   </Tr>
                 ))}
               </Tbl>
+              <Pagination {...pagedDocs.pager} className="px-6 py-4" />
             </CardContent>
-          </Card>
+            </Card>
 
-          <div className="grid gap-6 xl:grid-cols-[1fr_1fr]">
+            <div className="grid gap-6 xl:grid-cols-[1fr_1fr]">
             <Card>
               <CardHeader><CardTitle>Billing schedules</CardTitle></CardHeader>
               <CardContent className="space-y-4">
@@ -1620,7 +1817,61 @@ export function AdminSettingsPage() {
                 <Button onClick={() => saveTemplates.mutate()}><Save className="mr-2 h-4 w-4" />Save templates</Button>
               </CardContent>
             </Card>
+            </div>
           </div>
+
+          <div className={activeTab === "market" ? "space-y-6" : "hidden"}>
+            <Card>
+            <CardHeader>
+              <CardTitle>Market, stall, payment, and pickup configuration</CardTitle>
+              <CardDescription>Blocks and stalls use the shared market inventory. Configure operational payment and pickup information here.</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-sm text-muted-foreground">Manage market blocks, stall categories, numbers, rates, statuses, and assignments directly in Settings. Updates are shared throughout billing, applications, reports, and the vendor portal.</p>
+              <Field label="Payment methods (comma separated)"><Input onChange={(e) => setPaymentMethods(e.target.value)} value={paymentMethods} /></Field>
+              <FormGrid>
+                <Field label="GCash account name"><Input onChange={(e) => setGcash((current) => ({ ...current, accountName: e.target.value }))} value={gcash.accountName} /></Field>
+                <Field label="GCash number"><Input inputMode="numeric" onChange={(e) => setGcash((current) => ({ ...current, accountNumber: e.target.value }))} value={gcash.accountNumber} /></Field>
+              </FormGrid>
+              <Field label="GCash QR code (shown to vendors who pay with GCash)">
+                <Input accept="image/png,image/jpeg,image/webp" onChange={(e) => pickQrImage(e.target)} type="file" />
+                {gcash.qrImage ? (
+                  <div className="flex flex-wrap items-end gap-3">
+                    <img alt="Current GCash QR code" className="h-auto w-40 rounded-lg border border-border bg-white" src={gcash.qrImage} />
+                    <Button onClick={() => setGcash((current) => ({ ...current, qrImage: "" }))} size="sm" variant="outline">Remove QR code</Button>
+                  </div>
+                ) : <p className="text-sm text-muted-foreground">No QR code uploaded yet.</p>}
+                <p className="text-xs text-muted-foreground">PNG, JPG, or WebP, up to 500 KB. Press &quot;Save operational settings&quot; to apply, then scan it once to check the account name.</p>
+              </Field>
+              <Field label="Pickup enabled">
+                <Select onChange={(e) => setPickup((current) => ({ ...current, enabled: e.target.value === "Yes" }))} value={pickup.enabled ? "Yes" : "No"}><option>Yes</option><option>No</option></Select>
+              </Field>
+              <FormGrid>
+                <Field label="Pickup schedule"><Input onChange={(e) => setPickup((current) => ({ ...current, schedule: e.target.value }))} value={pickup.schedule} /></Field>
+                <Field label="Pickup location"><Input onChange={(e) => setPickup((current) => ({ ...current, location: e.target.value }))} value={pickup.location} /></Field>
+                <Field label="Pickup contact"><Input onChange={(e) => setPickup((current) => ({ ...current, contact: e.target.value }))} value={pickup.contact} /></Field>
+              </FormGrid>
+              <Field label="Pickup instructions"><Textarea onChange={(e) => setPickup((current) => ({ ...current, instructions: e.target.value }))} rows={3} value={pickup.instructions} /></Field>
+              <Button disabled={saveOperations.isPending} onClick={() => saveOperations.mutate()}><Save className="mr-2 h-4 w-4" />Save operational settings</Button>
+            </CardContent>
+            </Card>
+            <Card>
+            <CardHeader>
+              <CardTitle>Market blocks and stall inventory</CardTitle>
+              <CardDescription>This is the system-of-record for every stall and its billing rate.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <AdminStallsPage embedded />
+            </CardContent>
+            </Card>
+          </div>
+
+          <section className={activeTab === "billing" ? "space-y-4" : "hidden"}>
+            <AdminBillingPage />
+          </section>
+          <section className={activeTab === "reports" ? "space-y-4" : "hidden"}>
+            <AdminReportsPage />
+          </section>
         </div>
       ) : null}
 
@@ -1746,6 +1997,25 @@ function Td({ children, className }: { children: ReactNode; className?: string }
   return <td className={`px-6 py-4 text-foreground ${className ?? ""}`}>{children}</td>;
 }
 
+// Shows an uploaded file in place. Uploads are limited to PDF and images by the storage bucket.
+function DocumentPreview({ url, title }: { url?: string; title: string }) {
+  if (!url) return <p className="mt-3 text-sm text-muted-foreground">File is not available.</p>;
+  const isPdf = new URL(url).pathname.toLowerCase().endsWith(".pdf");
+  return (
+    <div className="mt-3 space-y-2">
+      {isPdf ? (
+        <iframe className="h-96 w-full rounded-lg border border-border bg-white" loading="lazy" src={url} title={title} />
+      ) : (
+        <img alt={title} className="max-h-96 w-full rounded-lg border border-border bg-white object-contain" loading="lazy" src={url} />
+      )}
+      {/* Also the fallback for phone browsers that cannot show a PDF inside a page */}
+      <a className="inline-flex items-center text-sm font-medium text-[#1e3a8a] hover:underline" href={url} rel="noopener noreferrer" target="_blank">
+        <ExternalLink className="mr-1.5 h-3.5 w-3.5" />Open full size
+      </a>
+    </div>
+  );
+}
+
 function ModalFooter({ children }: { children: ReactNode }) {
   return <div className="flex flex-wrap gap-3 border-t border-border pt-4">{children}</div>;
 }
@@ -1845,6 +2115,20 @@ function ErrorCard({ message }: { message: string }) {
   );
 }
 
+function getErrorMessage(error: unknown) {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const record = error as Record<string, unknown>;
+    const message = typeof record.message === "string" ? record.message : "";
+    const details = typeof record.details === "string" ? record.details : "";
+    const hint = typeof record.hint === "string" ? record.hint : "";
+    const parts = [message, details, hint].filter(Boolean);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  return "Something went wrong. Please try again.";
+}
+
 function formatCurrency(value: number) {
   return new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP", maximumFractionDigits: 0 }).format(value);
 }
@@ -1890,6 +2174,15 @@ function MockupTd({ children, style }: { children: ReactNode; style?: React.CSSP
     <td style={{ padding: "14px 16px", color: "#374151", verticalAlign: "middle", ...style }}>
       {children}
     </td>
+  );
+}
+
+function PaymentSummaryCard({ label, value, color }: { label: string; value: string; color: string }) {
+  return (
+    <div style={{ background: "#fff", borderRadius: "12px", border: "1px solid #e5e7eb", padding: "16px 20px" }}>
+      <p style={{ fontSize: "12px", color: "#6b7280", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", margin: "0 0 6px" }}>{label}</p>
+      <p style={{ fontSize: "22px", fontWeight: 700, color, margin: 0 }}>{value}</p>
+    </div>
   );
 }
 

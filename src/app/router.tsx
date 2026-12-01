@@ -18,6 +18,9 @@ const RegisterPage = lazy(() =>
 const ForgotPasswordPage = lazy(() =>
   import("@/pages/auth-pages").then((module) => ({ default: module.ForgotPasswordPage })),
 );
+const ResetPasswordPage = lazy(() =>
+  import("@/pages/auth-pages").then((module) => ({ default: module.ResetPasswordPage })),
+);
 const NotFoundPage = lazy(() =>
   import("@/pages/not-found-page").then((module) => ({ default: module.NotFoundPage })),
 );
@@ -32,12 +35,6 @@ const AdminApplicationsPage = lazy(() =>
 );
 const AdminStallsPage = lazy(() =>
   import("@/pages/admin-pages").then((module) => ({ default: module.AdminStallsPage })),
-);
-const AdminAssignmentsPage = lazy(() =>
-  import("@/pages/admin-pages").then((module) => ({ default: module.AdminAssignmentsPage })),
-);
-const AdminLeasesPage = lazy(() =>
-  import("@/pages/admin-pages").then((module) => ({ default: module.AdminLeasesPage })),
 );
 const AdminBillingPage = lazy(() =>
   import("@/pages/admin-pages").then((module) => ({ default: module.AdminBillingPage })),
@@ -94,6 +91,11 @@ export function AppRouter() {
             </Route>
           </Route>
 
+          {/* The emailed recovery link signs the user in, so this cannot sit under GuestOnlyRoute */}
+          <Route element={<AuthLayout />}>
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
+          </Route>
+
           <Route element={<BackOfficeRoute />}>
             <Route
               path="/admin"
@@ -123,22 +125,6 @@ export function AppRouter() {
                 element={
                   <RestrictedPage roles={["super_admin", "admin"]}>
                     <AdminStallsPage />
-                  </RestrictedPage>
-                }
-              />
-              <Route
-                path="assignments"
-                element={
-                  <RestrictedPage roles={["super_admin", "admin"]}>
-                    <AdminAssignmentsPage />
-                  </RestrictedPage>
-                }
-              />
-              <Route
-                path="leases"
-                element={
-                  <RestrictedPage roles={["super_admin", "admin"]}>
-                    <AdminLeasesPage />
                   </RestrictedPage>
                 }
               />

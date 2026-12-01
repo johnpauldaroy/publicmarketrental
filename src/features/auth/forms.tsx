@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
@@ -29,28 +29,32 @@ const forgotPasswordSchema = z.object({
   email: z.string().email("Enter a valid email address."),
 });
 
+const resetPasswordSchema = z
+  .object({
+    password: z.string().min(8, "Password must be at least 8 characters."),
+    confirmPassword: z.string().min(8, "Confirm your new password."),
+  })
+  .refine((value) => value.password === value.confirmPassword, {
+    message: "Passwords do not match.",
+    path: ["confirmPassword"],
+  });
+
+type ResetPasswordValues = z.infer<typeof resetPasswordSchema>;
 type LoginFormValues = z.infer<typeof loginSchema>;
 type RegisterFormValues = z.infer<typeof registerSchema>;
 type ForgotPasswordValues = z.infer<typeof forgotPasswordSchema>;
 
-export function LoginForm({ portal = "admin" }: { portal?: "admin" | "vendor" }) {
+export function LoginForm() {
   const navigate = useNavigate();
   const { signIn } = useAuth();
   const [showPassword, setShowPassword] = useState(false);
   const form = useForm<LoginFormValues>({
     resolver: zodResolver(loginSchema),
     defaultValues: {
-      email: "admin@culasi.gov.ph",
-      password: "culasi123",
+      email: "",
+      password: "",
     },
   });
-
-  useEffect(() => {
-    form.reset({
-      email: portal === "vendor" ? "vendor@culasi.gov.ph" : "admin@culasi.gov.ph",
-      password: "culasi123",
-    });
-  }, [form, portal]);
 
   const onSubmit = form.handleSubmit(async (values) => {
     try {
@@ -192,6 +196,43 @@ export function ForgotPasswordForm() {
 
       <Button className="w-full bg-[#294cc2] uppercase hover:bg-[#2045b8]" type="submit">
         Request password reset
+      </Button>
+    </form>
+  );
+}
+
+export function ResetPasswordForm() {
+  const navigate = useNavigate();
+  const { completePasswordReset, user } = useAuth();
+  const form = useForm<ResetPasswordValues>({
+    resolver: zodResolver(resetPasswordSchema),
+    defaultValues: {
+      password: "",
+      confirmPassword: "",
+    },
+  });
+
+  const onSubmit = form.handleSubmit(async (values) => {
+    try {
+      await completePasswordReset(values.password);
+      toast.success("Password updated.");
+      navigate(user ? getPortalHome(user.role) : "/login");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Unable to update password.");
+    }
+  });
+
+  return (
+    <form className="space-y-4" onSubmit={onSubmit}>
+      <Field label="New password" error={form.formState.errors.password?.message}>
+        <Input autoComplete="new-password" type="password" {...form.register("password")} />
+      </Field>
+      <Field label="Confirm new password" error={form.formState.errors.confirmPassword?.message}>
+        <Input autoComplete="new-password" type="password" {...form.register("confirmPassword")} />
+      </Field>
+
+      <Button className="w-full bg-[#294cc2] uppercase hover:bg-[#2045b8]" disabled={form.formState.isSubmitting} type="submit">
+        {form.formState.isSubmitting ? "Saving..." : "Set new password"}
       </Button>
     </form>
   );

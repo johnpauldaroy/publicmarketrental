@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { toGcashPayment, type GcashPayment } from "@/lib/utils";
 
 export type VendorApplicationStatusLabel =
   | "Draft"
@@ -72,7 +73,7 @@ export interface VendorSupportRequestRecord {
   status: VendorSupportStatusLabel;
 }
 
-export interface VendorStallRecord {
+export interface VendorStallInfo {
   stall: string;
   section: string;
   type: string;
@@ -82,7 +83,7 @@ export interface VendorStallRecord {
   notes: string;
   renewalStatus: "Not Requested" | "Pending Renewal Review";
   renewalRequestedAt?: string;
-  supportRequests: VendorSupportRequestRecord[];
+  supportRequests: { id: string; subject: string; detail: string; requestedAt: string; status: string }[];
 }
 
 export interface VendorWorkspaceSnapshot {
@@ -90,7 +91,9 @@ export interface VendorWorkspaceSnapshot {
   documents: VendorDocumentRecord[];
   billings: VendorBillingRecord[];
   notifications: VendorNotificationRecord[];
-  stall: VendorStallRecord;
+  stall: VendorStallInfo;
+  paymentMethods: string[];
+  gcashPayment: GcashPayment;
 }
 
 function requireSupabase() {
@@ -199,31 +202,61 @@ async function getVendor(profileId: string) {
   const db = requireSupabase();
   const { data, error } = await db
     .from("vendors")
-    .select("id, business_name")
+    .select("id, business_name, profile_id")
     .eq("profile_id", profileId)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(error.message);
+  }
+
+  if (data) {
+    return data;
+  }
+
+  const { data: profile, error: profileError } = await db
+    .from("profiles")
+    .select("full_name, role")
+    .eq("id", profileId)
     .single();
 
-  if (error) {
-    throw error;
+  if (profileError) {
+    throw new Error(profileError.message);
   }
 
-  return data;
-}
-
-async function getLatestLease(vendorId: string) {
-  const db = requireSupabase();
-  const { data, error } = await db
-    .from("leases")
-    .select("id, stall_id, start_date, end_date, monthly_rate, renewal_status, status")
-    .eq("vendor_id", vendorId)
-    .order("start_date", { ascending: false })
-    .limit(1);
-
-  if (error) {
-    throw error;
+  if (profile.role !== "vendor") {
+    throw new Error("Vendor account not found for this profile.");
   }
 
-  return data?.[0] ?? null;
+  const { data: createdVendor, error: createError } = await db
+    .from("vendors")
+    .insert({
+      profile_id: profileId,
+      business_name: profile.full_name || "New Vendor",
+      status: "active",
+    })
+    .select("id, business_name, profile_id")
+    .single();
+
+  if (createError) {
+    if (createError.code === "23505") {
+      const { data: retryVendor, error: retryError } = await db
+        .from("vendors")
+        .select("id, business_name, profile_id")
+        .eq("profile_id", profileId)
+        .single();
+
+      if (retryError) {
+        throw new Error(retryError.message);
+      }
+
+      return retryVendor;
+    }
+
+    throw new Error(createError.message);
+  }
+
+  return createdVendor;
 }
 
 async function createNotification(profileId: string, title: string, detail: string, status: string, link: string) {
@@ -237,16 +270,15 @@ async function createNotification(profileId: string, title: string, detail: stri
   });
 
   if (error) {
-    throw error;
+    throw new Error(error.message);
   }
 }
 
 export async function fetchVendorWorkspace(profileId: string): Promise<VendorWorkspaceSnapshot> {
   const db = requireSupabase();
   const vendor = await getVendor(profileId);
-  const latestLease = await getLatestLease(vendor.id);
 
-  const [applicationsResult, notificationsResult, supportResult, renewalResult] = await Promise.all([
+  const [applicationsResult, notificationsResult, supportResult, leasesResult, paymentSettingsResult, gcashResult] = await Promise.all([
     db
       .from("applications")
       .select("id, preferred_stall_id, business_type, preferred_section, preferred_stall_type, status, submitted_at, updated_at, rejection_reason, remarks")
@@ -262,33 +294,35 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
       .select("id, subject, detail, status, created_at")
       .eq("vendor_id", vendor.id)
       .order("created_at", { ascending: false }),
-    latestLease
-      ? db
-          .from("lease_renewal_requests")
-          .select("id, status, created_at")
-          .eq("lease_id", latestLease.id)
-          .order("created_at", { ascending: false })
-          .limit(1)
-      : Promise.resolve({ data: [], error: null }),
+    db
+      .from("leases")
+      .select("id, vendor_id, stall_id, start_date, end_date, monthly_rate, status, renewal_status, created_at")
+      .eq("vendor_id", vendor.id)
+      .order("created_at", { ascending: false }),
+    db.from("system_settings").select("value").eq("key", "payment_methods").maybeSingle(),
+    db.from("system_settings").select("value").eq("key", "gcash_payment").maybeSingle(),
   ]);
 
   if (applicationsResult.error) throw applicationsResult.error;
   if (notificationsResult.error) throw notificationsResult.error;
   if (supportResult.error) throw supportResult.error;
-  if (renewalResult.error) throw renewalResult.error;
+  if (leasesResult.error) throw leasesResult.error;
+  if (paymentSettingsResult.error) throw paymentSettingsResult.error;
 
   const applications = applicationsResult.data ?? [];
+  const leases = leasesResult.data ?? [];
   const preferredStallIds = applications
     .map((item) => item.preferred_stall_id)
     .filter((item): item is string => Boolean(item));
-  const activeStallIds = latestLease?.stall_id ? [latestLease.stall_id] : [];
-  const allStallIds = [...new Set([...preferredStallIds, ...activeStallIds])];
+  const leaseStallIds = leases.map((item) => item.stall_id).filter((item): item is string => Boolean(item));
+  const assignedApplication = applications.find((item) => item.status === "assigned" || item.status === "active") ?? null;
+  const allStallIds = [...new Set([...preferredStallIds, ...leaseStallIds])];
 
-  const [stallsResult, requirementsResult, documentsResult, paymentsResult] = await Promise.all([
+  const [stallsResult, requirementsResult, documentsResult, paymentsResult, billingsResult] = await Promise.all([
     allStallIds.length > 0
       ? db
           .from("stalls")
-          .select("id, stall_number, stall_type, monthly_rate, notes, section_id")
+          .select("id, stall_number, stall_type, monthly_rate, notes, section_id, status")
           .in("id", allStallIds)
       : Promise.resolve({ data: [], error: null }),
     db.from("document_requirements").select("id, name, sort_order"),
@@ -299,40 +333,74 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
           .in("application_id", applications.map((item) => item.id))
           .order("created_at", { ascending: false })
       : Promise.resolve({ data: [], error: null }),
-    latestLease
-      ? db
-          .from("payments")
-          .select("billing_id, payment_date, payment_method, receipt_number")
-          .eq("vendor_id", vendor.id)
-          .order("payment_date", { ascending: false })
-      : Promise.resolve({ data: [], error: null }),
+    db
+      .from("payments")
+      .select("billing_id, payment_date, payment_method, receipt_number")
+      .eq("vendor_id", vendor.id)
+      .eq("verification_status", "verified"),
+    db
+      .from("billings")
+      .select("id, lease_id, billing_month, amount_due, amount_paid, due_date, status")
+      .order("billing_month", { ascending: false }),
   ]);
 
   if (stallsResult.error) throw stallsResult.error;
   if (requirementsResult.error) throw requirementsResult.error;
   if (documentsResult.error) throw documentsResult.error;
   if (paymentsResult.error) throw paymentsResult.error;
-
-  const sectionIds = [...new Set((stallsResult.data ?? []).map((item) => item.section_id))];
-  const [sectionsResult, billingsResult] = await Promise.all([
-    sectionIds.length > 0
-      ? db.from("market_sections").select("id, name").in("id", sectionIds)
-      : Promise.resolve({ data: [], error: null }),
-    latestLease
-      ? db
-          .from("billings")
-          .select("id, billing_month, amount_due, amount_paid, due_date, status")
-          .eq("lease_id", latestLease.id)
-          .order("billing_month", { ascending: false })
-      : Promise.resolve({ data: [], error: null }),
-  ]);
-
-  if (sectionsResult.error) throw sectionsResult.error;
   if (billingsResult.error) throw billingsResult.error;
 
-  const sectionsById = new Map((sectionsResult.data ?? []).map((item) => [item.id, item.name]));
+  type StallRow = {
+    id: string;
+    stall_number: string;
+    stall_type: string;
+    monthly_rate: number | null;
+    notes: string | null;
+    section_id: string;
+    status: string;
+  };
+  type SectionRow = { id: string; name: string };
+  type RequirementRow = { id: string; name: string; sort_order: number };
+  type PaymentRow = { billing_id: string; payment_date: string; payment_method: string; receipt_number: string | null };
+  type BillingRow = {
+    id: string;
+    lease_id: string;
+    billing_month: string;
+    amount_due: number | null;
+    amount_paid: number | null;
+    due_date: string;
+    status: string;
+  };
+  type DocumentRow = {
+    id: string;
+    application_id: string;
+    requirement_id: string;
+    file_name: string;
+    file_url: string;
+    verification_status: string;
+    remarks: string | null;
+    expiry_date: string | null;
+    created_at: string;
+  };
+
+  const stalls = (stallsResult.data ?? []) as StallRow[];
+  const requirements = (requirementsResult.data ?? []) as RequirementRow[];
+  const documents = (documentsResult.data ?? []) as DocumentRow[];
+  const payments = (paymentsResult.data ?? []) as PaymentRow[];
+  const billings = (billingsResult.data ?? []) as BillingRow[];
+
+  const currentLease = leases.find((item) => item.status === "active") ?? leases[0] ?? null;
+  const sectionIds = [...new Set(stalls.map((item) => item.section_id))];
+  const sectionsResult = sectionIds.length > 0
+    ? await db.from("market_sections").select("id, name").in("id", sectionIds)
+    : { data: [] as SectionRow[], error: null };
+
+  if (sectionsResult.error) throw sectionsResult.error;
+
+  const sections = (sectionsResult.data ?? []) as SectionRow[];
+  const sectionsById = new Map(sections.map((item) => [item.id, item.name]));
   const stallsById = new Map(
-    (stallsResult.data ?? []).map((item) => [
+    stalls.map((item) => [
       item.id,
       {
         ...item,
@@ -340,10 +408,15 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
       },
     ]),
   );
-  const requirementsById = new Map((requirementsResult.data ?? []).map((item) => [item.id, item.name]));
-  const latestPaymentsByBilling = new Map(
-    (paymentsResult.data ?? []).map((item) => [item.billing_id, item]),
-  );
+  const requirementsById = new Map(requirements.map((item) => [item.id, item.name]));
+  const latestPaymentsByBilling = new Map(payments.map((item) => [item.billing_id, item]));
+  const stallId = currentLease?.stall_id ?? assignedApplication?.preferred_stall_id ?? null;
+  const currentStall = stallId ? stallsById.get(stallId) : null;
+  const renewalStatus = currentLease
+    ? ["due_soon", "in_progress"].includes(currentLease.renewal_status)
+      ? "Pending Renewal Review"
+      : "Not Requested"
+    : "Not Requested";
 
   const mappedApplications: VendorApplicationRecord[] = applications.map((item) => {
     const preferredStall = item.preferred_stall_id ? stallsById.get(item.preferred_stall_id) : null;
@@ -367,7 +440,7 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
   });
 
   // Generate signed URLs for documents that have real storage paths
-  const storagePaths = (documentsResult.data ?? [])
+  const storagePaths = documents
     .map((d) => d.file_url)
     .filter((url): url is string => Boolean(url) && !url.startsWith("uploaded-via"));
 
@@ -385,7 +458,7 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
     }
   }
 
-  const mappedDocuments: VendorDocumentRecord[] = (documentsResult.data ?? []).map((item) => ({
+  const mappedDocuments: VendorDocumentRecord[] = documents.map((item) => ({
     id: item.id,
     applicationId: item.application_id,
     document: requirementsById.get(item.requirement_id) ?? item.file_name,
@@ -397,7 +470,7 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
     fileName: item.file_name ?? undefined,
   }));
 
-  const mappedBillings: VendorBillingRecord[] = (billingsResult.data ?? []).map((item) => {
+  const mappedBillings: VendorBillingRecord[] = billings.map((item) => {
     const latestPayment = latestPaymentsByBilling.get(item.id);
 
     return {
@@ -425,34 +498,48 @@ export async function fetchVendorWorkspace(profileId: string): Promise<VendorWor
     read: item.is_read,
   }));
 
-  const activeStall = latestLease?.stall_id ? stallsById.get(latestLease.stall_id) : null;
-  const latestRenewal = renewalResult.data?.[0] ?? null;
-  const stall: VendorStallRecord = {
-    stall: activeStall ? `${activeStall.sectionName} ${activeStall.stall_number}` : "No stall assigned",
-    section: activeStall?.sectionName ?? "-",
-    type: activeStall?.stall_type ?? "-",
-    rate: latestLease ? `${formatCurrency(Number(latestLease.monthly_rate ?? 0))} / month` : "-",
-    leaseStart: latestLease ? formatDisplayDate(latestLease.start_date) : "-",
-    leaseEnd: latestLease ? formatDisplayDate(latestLease.end_date) : "-",
-    notes: activeStall?.notes ?? "No active lease notes available.",
-    renewalStatus: latestRenewal?.status === "pending" ? "Pending Renewal Review" : "Not Requested",
-    renewalRequestedAt: latestRenewal?.created_at ? formatDisplayDate(latestRenewal.created_at) : undefined,
-    supportRequests: (supportResult.data ?? []).map((item) => ({
-      id: item.id,
-      subject: item.subject,
-      detail: item.detail,
-      requestedAt: formatDisplayDate(item.created_at),
-      status: mapSupportStatus(item.status),
-    })),
-  };
+  const mappedSupportRequests = (supportResult.data ?? []).map((item) => ({
+    id: item.id,
+    subject: item.subject,
+    detail: item.detail,
+    requestedAt: formatDisplayDate(item.created_at),
+    status: mapSupportStatus(item.status),
+  }));
 
   return {
     applications: mappedApplications,
     documents: mappedDocuments,
     billings: mappedBillings,
     notifications: mappedNotifications,
-    stall,
+    paymentMethods: Array.isArray((paymentSettingsResult.data?.value as { methods?: unknown[] } | null)?.methods)
+      ? ((paymentSettingsResult.data?.value as { methods: unknown[] }).methods.map(String))
+      : ["Cash", "GCash"],
+    gcashPayment: toGcashPayment(gcashResult.data?.value),
+    stall: {
+      stall: currentStall ? `${currentStall.sectionName} ${currentStall.stall_number}` : "No stall assigned",
+      section: currentStall?.sectionName ?? "-",
+      type: currentStall?.stall_type ?? "-",
+      rate: currentStall ? formatCurrency(Number(currentStall.monthly_rate ?? 0)) : "-",
+      leaseStart: currentLease ? formatDisplayDate(currentLease.start_date) : "-",
+      leaseEnd: currentLease ? formatDisplayDate(currentLease.end_date) : "-",
+      notes: "No active lease notes available.",
+      renewalStatus: renewalStatus as "Not Requested" | "Pending Renewal Review",
+      renewalRequestedAt: currentLease?.created_at ? formatDisplayDate(currentLease.created_at) : undefined,
+      supportRequests: mappedSupportRequests,
+    },
   };
+}
+
+export async function requestVendorLeaseRenewal(profileId: string): Promise<void> {
+  const db = requireSupabase();
+  const vendor = await getVendor(profileId);
+  const { error } = await db.from("stall_support_requests").insert({
+    vendor_id: vendor.id,
+    subject: "Lease Renewal Request",
+    detail: "Vendor has requested lease renewal.",
+    status: "open",
+  });
+  if (error) throw new Error(error.message);
 }
 
 export async function saveVendorApplication(
@@ -479,12 +566,12 @@ export async function saveVendorApplication(
       .select("id")
       .single();
 
-    if (error) throw error;
+    if (error) throw new Error(error.message);
     return data.id;
   }
 
   const { data, error } = await db.from("applications").insert(payload).select("id").single();
-  if (error) throw error;
+  if (error) throw new Error(error.message);
   return data.id;
 }
 
@@ -528,7 +615,7 @@ export async function submitVendorApplication(
     "Application submitted",
     "Your stall request has been sent for review.",
     "submitted",
-    "/vendor/applications",
+    `/vendor/applications?application=${id}`,
   );
 
   return id;
@@ -543,7 +630,7 @@ export async function deleteVendorApplication(profileId: string, applicationId: 
     .eq("id", applicationId)
     .eq("vendor_id", vendor.id);
 
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 }
 
 export async function saveVendorDocument(
@@ -559,7 +646,7 @@ export async function saveVendorDocument(
     .eq("name", input.document)
     .single();
 
-  if (requirementError) throw requirementError;
+  if (requirementError) throw new Error(requirementError.message);
 
   let applicationId: string | null = input.applicationId ?? null;
   let existingFileUrl: string | null = null;
@@ -572,7 +659,7 @@ export async function saveVendorDocument(
       .eq("id", documentId)
       .single();
 
-    if (existingDocError) throw existingDocError;
+    if (existingDocError) throw new Error(existingDocError.message);
     applicationId = existingDoc.application_id;
     existingFileUrl = existingDoc.file_url;
     existingFileName = existingDoc.file_name;
@@ -584,7 +671,7 @@ export async function saveVendorDocument(
       .order("updated_at", { ascending: false })
       .limit(1);
 
-    if (latestApplicationError) throw latestApplicationError;
+    if (latestApplicationError) throw new Error(latestApplicationError.message);
     applicationId = latestApplication?.[0]?.id ?? null;
   }
 
@@ -606,8 +693,7 @@ export async function saveVendorDocument(
       .upload(storagePath, input.file, { upsert: true, contentType: input.file.type });
 
     if (uploadError) {
-      // Degrade gracefully — save the record without the file rather than blocking the whole save
-      fileUploadWarning = uploadError.message;
+      throw new Error(`File upload failed: ${uploadError.message}`);
     } else {
       fileUrl = storagePath;
       fileName = input.file.name;
@@ -621,21 +707,28 @@ export async function saveVendorDocument(
     file_name: fileName,
     verification_status: "pending",
     remarks: input.remarks,
-    expiry_date: toIsoDate(input.expiry),
+    expiry_date: input.expiry ? toIsoDate(input.expiry) : null,
   };
 
-  const id = documentId
-    ? (
-        await db
-          .from("application_documents")
-          .update(payload)
-          .eq("id", documentId)
-          .select("id")
-          .single()
-      ).data?.id
-    : (
-        await db.from("application_documents").upsert(payload).select("id").single()
-      ).data?.id;
+  let id: string | undefined;
+  if (documentId) {
+    const { data, error } = await db
+      .from("application_documents")
+      .update(payload)
+      .eq("id", documentId)
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+    id = data?.id;
+  } else {
+    const { data, error } = await db
+      .from("application_documents")
+      .upsert(payload, { onConflict: "application_id,requirement_id" })
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+    id = data?.id;
+  }
 
   if (!id) {
     throw new Error("Unable to save document.");
@@ -646,7 +739,7 @@ export async function saveVendorDocument(
     "Document uploaded",
     `${input.document} is now pending verification.`,
     "pending",
-    "/vendor/documents",
+    `/vendor/documents?application=${applicationId}`,
   );
 
   return { id, fileUploadWarning };
@@ -655,74 +748,66 @@ export async function saveVendorDocument(
 export async function deleteVendorDocument(documentId: string) {
   const db = requireSupabase();
   const { error } = await db.from("application_documents").delete().eq("id", documentId);
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 }
 
 export async function recordVendorPayment(
   profileId: string,
-  input: { billingId: string; amount: number; method: string; reference?: string },
+  input: { billingId: string; amount: number; method: string; reference?: string; proof?: File | null; advanceMonths?: number },
 ) {
   const db = requireSupabase();
   const vendor = await getVendor(profileId);
-  const { error } = await db.from("payments").insert({
-    billing_id: input.billingId,
+  const advanceMonths = Math.max(1, Math.min(input.advanceMonths ?? 1, 12));
+  const isGcash = input.method.toLowerCase() === "gcash";
+  if (isGcash && !input.reference?.trim()) throw new Error("GCash reference number is required.");
+  if (!input.proof) throw new Error(isGcash ? "Proof of payment is required for GCash." : "A photo of the official receipt is required.");
+
+  const groupId = crypto.randomUUID();
+  let proofPath: string | null = null;
+  if (input.proof) {
+    const extension = input.proof.name.split(".").pop()?.toLowerCase() || "bin";
+    proofPath = `${profileId}/${groupId}/proof.${extension}`;
+    const { error: uploadError } = await db.storage
+      .from("payment-proofs")
+      .upload(proofPath, input.proof, { contentType: input.proof.type, upsert: false });
+    if (uploadError) throw new Error(uploadError.message);
+  }
+
+  let allocations: Array<{ billing_id: string; remaining: number }> = [{ billing_id: input.billingId, remaining: input.amount }];
+  if (advanceMonths > 1) {
+    const { data, error: prepareError } = await db.rpc("prepare_vendor_advance_billings", {
+      start_billing_id: input.billingId,
+      month_count: advanceMonths,
+    });
+    if (prepareError) throw new Error(prepareError.message);
+    allocations = ((data ?? []) as Array<{ billing_id: string; remaining: number }>).filter((item) => Number(item.remaining) > 0);
+  }
+
+  const { error } = await db.from("payments").insert(allocations.map((allocation) => ({
+    billing_id: allocation.billing_id,
     vendor_id: vendor.id,
-    amount: input.amount,
+    amount: advanceMonths > 1 ? Number(allocation.remaining) : input.amount,
     payment_date: new Date().toISOString().slice(0, 10),
     payment_method: input.method,
-    receipt_number: input.reference ?? null,
+    receipt_number: input.reference?.trim() || null,
+    proof_path: proofPath,
+    payment_group_id: groupId,
+    verification_status: "pending",
     submitted_by_vendor: true,
-    notes: "Submitted from vendor portal",
-  });
+    notes: advanceMonths > 1 ? `Vendor advance payment covering ${advanceMonths} months` : "Submitted from vendor portal",
+  })));
 
-  if (error) throw error;
+  if (error) {
+    if (proofPath) await db.storage.from("payment-proofs").remove([proofPath]);
+    throw new Error(error.message);
+  }
 
   await createNotification(
     profileId,
-    "Payment logged",
-    "Your payment entry has been recorded in the billing ledger.",
-    "paid",
+    "Payment submitted",
+    "Your payment is awaiting verification by the finance team.",
+    "pending",
     "/vendor/billing",
-  );
-}
-
-export async function requestVendorLeaseRenewal(profileId: string) {
-  const db = requireSupabase();
-  const vendor = await getVendor(profileId);
-  const latestLease = await getLatestLease(vendor.id);
-
-  if (!latestLease) {
-    throw new Error("No active lease is available for renewal.");
-  }
-
-  const { data: existingRequest, error: existingRequestError } = await db
-    .from("lease_renewal_requests")
-    .select("id")
-    .eq("lease_id", latestLease.id)
-    .eq("status", "pending")
-    .limit(1);
-
-  if (existingRequestError) throw existingRequestError;
-
-  if ((existingRequest ?? []).length > 0) {
-    return;
-  }
-
-  const { error } = await db.from("lease_renewal_requests").insert({
-    lease_id: latestLease.id,
-    vendor_id: vendor.id,
-    requested_by: profileId,
-    notes: "Submitted from vendor portal",
-  });
-
-  if (error) throw error;
-
-  await createNotification(
-    profileId,
-    "Renewal request received",
-    "Your lease renewal request was sent to the market administrator.",
-    "under_review",
-    "/vendor/stall",
   );
 }
 
@@ -732,17 +817,15 @@ export async function submitVendorSupportRequest(
 ) {
   const db = requireSupabase();
   const vendor = await getVendor(profileId);
-  const latestLease = await getLatestLease(vendor.id);
 
   const { error } = await db.from("stall_support_requests").insert({
     vendor_id: vendor.id,
-    lease_id: latestLease?.id ?? null,
-    stall_id: latestLease?.stall_id ?? null,
+    stall_id: null,
     subject: input.subject,
     detail: input.detail,
   });
 
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 
   await createNotification(
     profileId,
@@ -756,7 +839,7 @@ export async function submitVendorSupportRequest(
 export async function markAllVendorNotificationsRead(profileId: string) {
   const db = requireSupabase();
   const { error } = await db.from("notifications").update({ is_read: true }).eq("user_id", profileId);
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 }
 
 export async function toggleVendorNotificationRead(profileId: string, notificationId: string, read: boolean) {
@@ -766,7 +849,7 @@ export async function toggleVendorNotificationRead(profileId: string, notificati
     .update({ is_read: read })
     .eq("id", notificationId)
     .eq("user_id", profileId);
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 }
 
 export async function deleteVendorNotification(profileId: string, notificationId: string) {
@@ -776,5 +859,5 @@ export async function deleteVendorNotification(profileId: string, notificationId
     .delete()
     .eq("id", notificationId)
     .eq("user_id", profileId);
-  if (error) throw error;
+  if (error) throw new Error(error.message);
 }

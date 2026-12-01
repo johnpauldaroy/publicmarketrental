@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { useAuth } from "@/features/auth/auth-context";
+import { toGcashPayment, type GcashPayment } from "@/lib/utils";
 import {
   deleteVendorApplication as deleteVendorApplicationRemote,
   deleteVendorDocument as deleteVendorDocumentRemote,
@@ -21,6 +22,7 @@ import {
   submitVendorApplication,
   submitVendorSupportRequest,
   toggleVendorNotificationRead,
+  type VendorStallInfo,
 } from "@/integrations/supabase/vendor-service";
 
 export type VendorApplicationStatus =
@@ -90,25 +92,16 @@ export interface VendorSupportRequest {
   status: VendorSupportRequestStatus;
 }
 
-export interface VendorStallRecord {
-  stall: string;
-  section: string;
-  type: string;
-  rate: string;
-  leaseStart: string;
-  leaseEnd: string;
-  notes: string;
-  renewalStatus: "Not Requested" | "Pending Renewal Review";
-  renewalRequestedAt?: string;
-  supportRequests: VendorSupportRequest[];
-}
+export type VendorStallRecord = VendorStallInfo;
 
 interface VendorWorkspaceState {
   applications: VendorApplication[];
   documents: VendorDocumentRecord[];
   billings: VendorBillingRecord[];
   notifications: VendorNotificationRecord[];
-  stall: VendorStallRecord;
+  stall: VendorStallInfo;
+  paymentMethods: string[];
+  gcashPayment: GcashPayment;
 }
 
 interface VendorProfileInput {
@@ -138,6 +131,8 @@ interface VendorPaymentInput {
   amount: number;
   method: string;
   reference?: string;
+  proof?: File | null;
+  advanceMonths?: number;
 }
 
 interface VendorSupportRequestInput {
@@ -180,6 +175,8 @@ function emptyState(): VendorWorkspaceState {
       renewalStatus: "Not Requested",
       supportRequests: [],
     },
+    paymentMethods: ["Cash", "GCash"],
+    gcashPayment: toGcashPayment(null),
   };
 }
 

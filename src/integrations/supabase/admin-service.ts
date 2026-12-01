@@ -1,5 +1,6 @@
+import { toGcashPayment, type GcashPayment } from "@/lib/utils";
 import type { ActivityItem, MetricCardData } from "@/types/domain";
-import { supabase } from "@/integrations/supabase/client";
+import { createIsolatedAuthClient, supabase } from "@/integrations/supabase/client";
 
 export interface AdminOption {
   label: string;
@@ -18,6 +19,8 @@ export interface VendorRegistryRecord {
   businessType: string;
   status: string;
   assignedStall: string;
+  rent: number;
+  paymentStatus: string;
   balance: number;
   lastPayment: string;
 }
@@ -41,20 +44,6 @@ export interface AdminApplicationRecord {
   documentsVerified: number;
 }
 
-export interface AdminDocumentRecord {
-  id: string;
-  applicationId: string;
-  vendorProfileId: string;
-  vendorName: string;
-  document: string;
-  expiry: string;
-  status: string;
-  remarks: string;
-  uploadedAt: string;
-  fileUrl?: string;
-  fileName?: string;
-}
-
 export interface AdminStallRecord {
   id: string;
   sectionId: string;
@@ -65,44 +54,21 @@ export interface AdminStallRecord {
   rate: number;
   status: string;
   notes: string;
-}
-
-export interface AdminAssignmentRecord {
-  leaseId: string;
-  vendorId: string;
-  vendorProfileId: string;
-  vendor: string;
-  stallId: string;
-  stall: string;
-  startDate: string;
-  endDate: string;
-  status: string;
-  encodedBy: string;
-}
-
-export interface AdminLeaseRecord {
-  id: string;
-  vendorId: string;
-  vendorProfileId: string;
-  vendor: string;
-  stallId: string;
-  stall: string;
-  monthlyRate: number;
-  renewalStatus: string;
-  leaseEnd: string;
-  leaseEndIso: string;
-  status: string;
+  currentVendorId: string | null;
+  currentVendorName: string | null;
+  currentVendorEmail: string | null;
+  currentVendorPhone: string | null;
 }
 
 export interface AdminBillingRecord {
   id: string;
-  leaseId: string;
   vendorId: string;
   vendorProfileId: string;
   vendor: string;
   stall: string;
   billingMonth: string;
   billingMonthIso: string;
+  baseAmount: number;
   amountDue: number;
   dueDate: string;
   dueDateIso: string;
@@ -123,6 +89,11 @@ export interface AdminPaymentRecord {
   paymentDateIso: string;
   method: string;
   receipt: string;
+  internalReference: string;
+  verificationStatus: string;
+  proofPath: string | null;
+  proofUrl: string | null;
+  paymentGroupId: string;
   recordedBy: string;
   notes: string;
 }
@@ -188,6 +159,15 @@ export interface AdminSettingsSnapshot {
     rejection: string;
     overdue: string;
   };
+  paymentMethods: string[];
+  gcashPayment: GcashPayment;
+  pickupInformation: {
+    enabled: boolean;
+    schedule: string;
+    location: string;
+    contact: string;
+    instructions: string;
+  };
 }
 
 export interface AdminDashboardSnapshot {
@@ -200,15 +180,31 @@ export interface AdminDashboardSnapshot {
   occupancyBySection: Array<{ section: string; occupied: number; available: number }>;
 }
 
+export interface AdminDocumentRecord {
+  id: string;
+  applicationId: string;
+  vendorProfileId: string;
+  vendorName: string;
+  document: string;
+  expiry: string;
+  status: string;
+  remarks: string;
+  uploadedAt: string;
+  fileUrl?: string;
+  fileName?: string;
+}
+
 export interface AdminReportsSnapshot {
   summary: Array<{ label: string; value: string; note: string }>;
   rows: Array<Record<string, string>>;
 }
 
 export interface ReportFiltersInput {
-  dateFrom: string;
-  dateTo: string;
+  month: string;
+  year: string;
   section: string;
+  stallNumber: string;
+  vendorName: string;
   paymentStatus: string;
 }
 
@@ -277,6 +273,18 @@ function todayIso() {
   return new Date().toISOString().slice(0, 10);
 }
 
+interface CoreMaps {
+  profiles: Array<{ id: string; full_name: string; email: string; phone: string | null; role: string }>;
+  vendors: Array<{ id: string; profile_id: string; business_name: string; business_type: string | null; status: string }>;
+  sections: Array<{ id: string; name: string; code: string }>;
+  stalls: Array<{ id: string; section_id: string; stall_number: string; stall_type: string; monthly_rate: number; status: string; notes: string | null; vendor_id: string | null }>;
+  profileById: Map<string, CoreMaps["profiles"][number]>;
+  vendorById: Map<string, CoreMaps["vendors"][number]>;
+  vendorByProfileId: Map<string, CoreMaps["vendors"][number]>;
+  sectionById: Map<string, CoreMaps["sections"][number]>;
+  stallById: Map<string, CoreMaps["stalls"][number] & { label: string }>;
+}
+
 async function logActivity(
   actorId: string,
   action: string,
@@ -309,13 +317,13 @@ async function notifyUser(userId: string, title: string, message: string, type: 
   }
 }
 
-async function loadCoreMaps() {
+async function loadCoreMaps(): Promise<CoreMaps> {
   const db = requireSupabase();
   const [profilesResult, vendorsResult, sectionsResult, stallsResult] = await Promise.all([
     db.from("profiles").select("id, full_name, email, phone, role"),
     db.from("vendors").select("id, profile_id, business_name, business_type, status"),
     db.from("market_sections").select("id, name, code").order("sort_order", { ascending: true }),
-    db.from("stalls").select("id, section_id, stall_number, stall_type, monthly_rate, status, notes"),
+    db.from("stalls").select("id, section_id, stall_number, stall_type, monthly_rate, status, notes, vendor_id"),
   ]);
 
   if (profilesResult.error) throw profilesResult.error;
@@ -326,7 +334,7 @@ async function loadCoreMaps() {
   const profiles = profilesResult.data ?? [];
   const vendors = vendorsResult.data ?? [];
   const sections = sectionsResult.data ?? [];
-  const stalls = stallsResult.data ?? [];
+  const stalls = (stallsResult.data ?? []).map((s) => ({ ...s, vendor_id: s.vendor_id ?? null }));
 
   const profileById = new Map(profiles.map((item) => [item.id, item]));
   const vendorById = new Map(vendors.map((item) => [item.id, item]));
@@ -342,32 +350,44 @@ async function loadCoreMaps() {
     ]),
   );
 
-  return { profiles, vendors, sections, stalls, profileById, vendorById, vendorByProfileId, sectionById, stallById };
+  return {
+    profiles,
+    vendors,
+    sections,
+    stalls,
+    profileById,
+    vendorById,
+    vendorByProfileId,
+    sectionById,
+    stallById,
+  };
 }
 
 export async function fetchAdminDashboardSnapshot(): Promise<AdminDashboardSnapshot> {
   const db = requireSupabase();
   const core = await loadCoreMaps();
-  const [applicationsResult, documentsResult, leasesResult, billingsResult, paymentsResult, activitiesResult] =
+  const [applicationsResult, documentsResult, billingsResult, activitiesResult] =
     await Promise.all([
       db.from("applications").select("id, vendor_id, preferred_stall_id, status, updated_at, application_type"),
       db.from("application_documents").select("id, application_id, verification_status"),
-      db.from("leases").select("id, vendor_id, stall_id, status"),
       db.from("billings").select("id, amount_due, amount_paid, status, due_date"),
-      db.from("payments").select("id, amount, payment_date"),
       db.from("activity_logs").select("id, action, entity_name, entity_id, metadata, created_at").order("created_at", { ascending: false }).limit(5),
     ]);
 
+  let paymentsResult = await db.from("payments").select("id, amount, payment_date").eq("verification_status", "verified");
+  if (paymentsResult.error?.code === "42703") {
+    // Legacy payments predate verification workflow; treat recorded entries as collected.
+    paymentsResult = await db.from("payments").select("id, amount, payment_date");
+  }
+
   if (applicationsResult.error) throw applicationsResult.error;
   if (documentsResult.error) throw documentsResult.error;
-  if (leasesResult.error) throw leasesResult.error;
   if (billingsResult.error) throw billingsResult.error;
   if (paymentsResult.error) throw paymentsResult.error;
   if (activitiesResult.error) throw activitiesResult.error;
 
   const applications = applicationsResult.data ?? [];
   const documents = documentsResult.data ?? [];
-  const leases = leasesResult.data ?? [];
   const billings = billingsResult.data ?? [];
   const payments = paymentsResult.data ?? [];
   const activities = activitiesResult.data ?? [];
@@ -437,7 +457,7 @@ export async function fetchAdminDashboardSnapshot(): Promise<AdminDashboardSnaps
       {
         label: "Total stalls",
         value: `${core.stalls.length}`,
-        delta: `${leases.filter((item) => item.status === "active").length} active lease records`,
+        delta: `${core.stalls.length} records available`,
       },
       {
         label: "Occupied stalls",
@@ -504,6 +524,16 @@ export async function fetchVendorOptions(): Promise<AdminOption[]> {
   }));
 }
 
+export async function fetchVendorLeaseRates(): Promise<Record<string, number | null>> {
+  const core = await loadCoreMaps();
+  const out: Record<string, number | null> = {};
+  for (const vendor of core.vendors) {
+    const stall = core.stalls.find((s) => s.status === "occupied" && s.vendor_id === vendor.id);
+    out[vendor.id] = stall ? Number(stall.monthly_rate ?? null) : null;
+  }
+  return out;
+}
+
 export async function fetchUserOptions(): Promise<AdminOption[]> {
   const core = await loadCoreMaps();
   return core.profiles.map((item) => ({
@@ -522,52 +552,42 @@ export async function fetchStallOptions(status?: string[]): Promise<AdminOption[
     }));
 }
 
-export async function fetchLeaseOptions(): Promise<AdminOption[]> {
-  const leases = await fetchAssignments();
-  return leases.map((item) => ({
-    label: `${item.vendor} - ${item.stall}`,
-    value: item.leaseId,
-  }));
-}
-
 export async function fetchVendorRegistry(): Promise<{
   summary: [string, string][];
   rows: VendorRegistryRecord[];
 }> {
   const db = requireSupabase();
   const core = await loadCoreMaps();
-  const [leasesResult, billingsResult, paymentsResult] = await Promise.all([
-    db.from("leases").select("id, vendor_id, stall_id, status, end_date"),
-    db.from("billings").select("id, lease_id, amount_due, amount_paid"),
-    db.from("payments").select("id, vendor_id, payment_date").order("payment_date", { ascending: false }),
-  ]);
+  const billingsResult = await db.from("billings").select("id, vendor_id, amount_due, amount_paid, status");
 
-  if (leasesResult.error) throw leasesResult.error;
+  let paymentsResult = await db.from("payments").select("id, vendor_id, payment_date").eq("verification_status", "verified").order("payment_date", { ascending: false });
+  if (paymentsResult.error?.code === "42703") {
+    paymentsResult = await db.from("payments").select("id, vendor_id, payment_date").order("payment_date", { ascending: false });
+  }
+
   if (billingsResult.error) throw billingsResult.error;
   if (paymentsResult.error) throw paymentsResult.error;
 
-  const leases = leasesResult.data ?? [];
   const billings = billingsResult.data ?? [];
   const payments = paymentsResult.data ?? [];
-  const activeLeaseByVendor = new Map<string, (typeof leases)[number]>();
 
-  for (const lease of leases) {
-    if (lease.status !== "active") {
-      continue;
-    }
-
-    activeLeaseByVendor.set(lease.vendor_id, lease);
+  const stallsByVendorId = new Map<string, typeof core.stalls>();
+  for (const stall of core.stalls) {
+    if (!stall.vendor_id) continue;
+    stallsByVendorId.set(stall.vendor_id, [...(stallsByVendorId.get(stall.vendor_id) ?? []), stall]);
   }
 
   const balanceByVendor = new Map<string, number>();
+  const billedVendors = new Set<string>();
+  const overdueVendors = new Set<string>();
+  const partialVendors = new Set<string>();
   for (const billing of billings) {
-    const lease = leases.find((item) => item.id === billing.lease_id);
-    if (!lease) continue;
-    balanceByVendor.set(
-      lease.vendor_id,
-      (balanceByVendor.get(lease.vendor_id) ?? 0) +
-        Math.max(Number(billing.amount_due ?? 0) - Number(billing.amount_paid ?? 0), 0),
-    );
+    if (!billing.vendor_id) continue;
+    billedVendors.add(billing.vendor_id);
+    const remaining = Math.max(Number(billing.amount_due ?? 0) - Number(billing.amount_paid ?? 0), 0);
+    balanceByVendor.set(billing.vendor_id, (balanceByVendor.get(billing.vendor_id) ?? 0) + remaining);
+    if (remaining > 0 && billing.status === "overdue") overdueVendors.add(billing.vendor_id);
+    if (remaining > 0 && Number(billing.amount_paid ?? 0) > 0) partialVendors.add(billing.vendor_id);
   }
 
   const lastPaymentByVendor = new Map<string, string>();
@@ -579,7 +599,18 @@ export async function fetchVendorRegistry(): Promise<{
 
   const rows = core.vendors.map((vendor) => {
     const profile = core.profileById.get(vendor.profile_id);
-    const lease = activeLeaseByVendor.get(vendor.id);
+    const vendorStalls = stallsByVendorId.get(vendor.id) ?? [];
+    const assignedStall = vendorStalls.map((stall) => core.stallById.get(stall.id)?.label ?? stall.stall_number).join(", ") || "-";
+    const balance = balanceByVendor.get(vendor.id) ?? 0;
+    const paymentStatus = !billedVendors.has(vendor.id)
+      ? "No Billing"
+      : balance <= 0
+        ? "Paid"
+        : overdueVendors.has(vendor.id)
+          ? "Overdue"
+          : partialVendors.has(vendor.id)
+            ? "Partial"
+            : "Unpaid";
 
     return {
       id: vendor.id,
@@ -590,8 +621,10 @@ export async function fetchVendorRegistry(): Promise<{
       businessName: vendor.business_name,
       businessType: vendor.business_type ?? "-",
       status: titleizeStatus(vendor.status),
-      assignedStall: lease?.stall_id ? core.stallById.get(lease.stall_id)?.label ?? "-" : "-",
-      balance: balanceByVendor.get(vendor.id) ?? 0,
+      assignedStall,
+      rent: vendorStalls.reduce((sum, stall) => sum + Number(stall.monthly_rate ?? 0), 0),
+      paymentStatus,
+      balance,
       lastPayment: lastPaymentByVendor.get(vendor.id) ?? "-",
     };
   });
@@ -600,7 +633,7 @@ export async function fetchVendorRegistry(): Promise<{
     summary: [
       ["Active vendors", `${rows.filter((item) => item.status === "Active").length}`],
       ["Finance holds", `${rows.filter((item) => item.balance > 0).length}`],
-      ["Renewals due", `${leases.filter((item) => item.status === "active").length}`],
+      ["Registered vendors", `${rows.length}`],
     ],
     rows,
   };
@@ -646,6 +679,59 @@ export async function updateVendorRecord(
     businessName: input.businessName,
     status: input.status,
   });
+}
+
+export async function createVendorAccount(
+  actorId: string,
+  input: {
+    fullName: string;
+    email: string;
+    phone: string;
+    businessName: string;
+    businessType: string;
+    password: string;
+  },
+) {
+  // Sign up on a throwaway client so the admin's own session is not replaced.
+  // The handle_new_user trigger creates the profile and vendor rows.
+  const authClient = createIsolatedAuthClient();
+  if (!authClient) throw new Error("Supabase client is not configured.");
+
+  const { data, error } = await authClient.auth.signUp({
+    email: input.email.trim().toLowerCase(),
+    password: input.password,
+    options: {
+      data: {
+        full_name: input.fullName,
+        phone: input.phone,
+        role: "vendor",
+        business_name: input.businessName,
+        business_type: input.businessType,
+        address: "",
+      },
+    },
+  });
+
+  if (error) throw new Error(error.message);
+  if (!data.user || data.user.identities?.length === 0) {
+    throw new Error("An account with this email already exists.");
+  }
+
+  await logActivity(actorId, "created", "vendor", data.user.id, {
+    businessName: input.businessName,
+    email: input.email,
+  });
+
+  return { requiresEmailConfirmation: !data.session };
+}
+
+export async function deleteVendor(actorId: string, vendorId: string) {
+  const db = requireSupabase();
+
+  const { error } = await db.from("vendors").delete().eq("id", vendorId);
+  if (error) throw error;
+
+  await logActivity(actorId, "deleted", "vendor", vendorId);
 }
 
 export async function fetchApplications(): Promise<{
@@ -804,7 +890,7 @@ export async function createWalkInApplication(
     "Walk-in application received",
     "Your stall application has been submitted by market staff.",
     "submitted",
-    "/vendor/applications",
+    `/vendor/applications?application=${data.id}`,
   );
 
   await logActivity(actorId, "created", "application", data.id, {
@@ -857,11 +943,97 @@ export async function updateApplicationReview(
     "Application updated",
     `Your application status is now ${titleizeStatus(input.status)}.`,
     input.status,
-    "/vendor/applications",
+    `/vendor/applications?application=${input.applicationId}`,
   );
 
   await logActivity(actorId, input.status, "application", input.applicationId, {
     remarks: input.remarks,
+  });
+}
+
+function addMonthsIso(value: string, months: number) {
+  const date = new Date(value);
+  date.setMonth(date.getMonth() + months);
+  return date.toISOString().slice(0, 10);
+}
+
+export async function completeApplicationAssignment(
+  actorId: string,
+  input: {
+    applicationId: string;
+    stallId: string;
+    remarks: string;
+  },
+) {
+  const db = requireSupabase();
+  const core = await loadCoreMaps();
+  const { data: application, error: applicationError } = await db
+    .from("applications")
+    .select("id, vendor_id, preferred_stall_id, status, remarks")
+    .eq("id", input.applicationId)
+    .single();
+
+  if (applicationError) throw applicationError;
+
+  const { data: stall, error: stallError } = await db
+    .from("stalls")
+    .select("id, stall_number, stall_type, monthly_rate, status, section_id")
+    .eq("id", input.stallId)
+    .single();
+
+  if (stallError) throw stallError;
+
+  if (!stall) {
+    throw new Error("Selected stall was not found.");
+  }
+
+  const stallVendorId = core.stallById.get(stall.id)?.vendor_id ?? null;
+  if (stall.status === "occupied" && stallVendorId !== application.vendor_id) {
+    throw new Error("Selected stall is already occupied.");
+  }
+
+  const { data: vendor, error: vendorError } = await db
+    .from("vendors")
+    .select("profile_id")
+    .eq("id", application.vendor_id)
+    .single();
+
+  if (vendorError) throw vendorError;
+
+  const nowIso = new Date().toISOString();
+
+  const { error: stallErrorUpdate } = await db
+    .from("stalls")
+    .update({ status: "occupied", vendor_id: application.vendor_id })
+    .eq("id", stall.id);
+  if (stallErrorUpdate) throw stallErrorUpdate;
+
+  const { error: applicationUpdateError } = await db
+    .from("applications")
+    .update({
+      status: "assigned",
+      preferred_stall_id: stall.id,
+      reviewed_by: actorId,
+      reviewed_at: nowIso,
+      remarks: input.remarks || application.remarks || null,
+      rejection_reason: null,
+    })
+    .eq("id", input.applicationId);
+
+  if (applicationUpdateError) throw applicationUpdateError;
+
+  await notifyUser(
+    vendor.profile_id,
+    "Application completed",
+    `Your stall application has been completed and assigned to ${core.stallById.get(stall.id)?.label ?? `stall ${stall.stall_number}`}.`,
+    "assigned",
+    `/vendor/applications?application=${input.applicationId}`,
+  );
+
+  await logActivity(actorId, "assigned", "application", input.applicationId, {
+    applicationId: input.applicationId,
+    stallId: stall.id,
+    monthlyRate: Number(stall.monthly_rate ?? 0),
   });
 }
 
@@ -964,7 +1136,7 @@ export async function updateDocumentVerification(
     "Document verification updated",
     `Your uploaded document is now ${titleizeStatus(input.status)}.`,
     input.status,
-    "/vendor/documents",
+    `/vendor/documents?application=${document.application_id}`,
   );
 
   await logActivity(actorId, input.status, "application_document", input.documentId, {
@@ -977,17 +1149,27 @@ export async function fetchStalls(): Promise<{
   rows: AdminStallRecord[];
 }> {
   const core = await loadCoreMaps();
-  const rows = core.stalls.map((item) => ({
-    id: item.id,
-    sectionId: item.section_id,
-    section: core.sectionById.get(item.section_id)?.name ?? "Unassigned",
-    stallNumber: item.stall_number,
-    stall: `${core.sectionById.get(item.section_id)?.name ?? "Section"} ${item.stall_number}`,
-    type: item.stall_type,
-    rate: Number(item.monthly_rate ?? 0),
-    status: titleizeStatus(item.status),
-    notes: item.notes ?? "",
-  }));
+
+  const rows = core.stalls.map((item) => {
+    const vendorId = item.vendor_id ?? null;
+    const vendor = vendorId ? core.vendorById.get(vendorId) : null;
+    const profile = vendor ? core.profileById.get(vendor.profile_id) : null;
+    return {
+      id: item.id,
+      sectionId: item.section_id,
+      section: core.sectionById.get(item.section_id)?.name ?? "Unassigned",
+      stallNumber: item.stall_number,
+      stall: `${core.sectionById.get(item.section_id)?.name ?? "Section"} ${item.stall_number}`,
+      type: item.stall_type,
+      rate: Number(item.monthly_rate ?? 0),
+      status: titleizeStatus(item.status),
+      notes: item.notes ?? "",
+      currentVendorId: vendorId,
+      currentVendorName: profile?.full_name ?? vendor?.business_name ?? null,
+      currentVendorEmail: profile?.email ?? null,
+      currentVendorPhone: profile?.phone ?? null,
+    };
+  });
 
   return {
     summary: [
@@ -1009,17 +1191,25 @@ export async function saveStall(
     monthlyRate: number;
     status: string;
     notes: string;
+    vendorId?: string | null;
   },
 ) {
   const db = requireSupabase();
-  const payload = {
+  const normalizedStatus = input.status.toLowerCase().replace(/\s+/g, "_");
+  const payload: Record<string, unknown> = {
     section_id: input.sectionId,
     stall_number: input.stallNumber,
     stall_type: input.stallType,
     monthly_rate: input.monthlyRate,
-    status: input.status.toLowerCase().replace(/\s+/g, "_"),
+    status: normalizedStatus,
     notes: input.notes,
   };
+  // Set vendor_id when provided; clear it when stall is no longer occupied
+  if (input.vendorId !== undefined) {
+    payload.vendor_id = input.vendorId ?? null;
+  } else if (normalizedStatus !== "occupied") {
+    payload.vendor_id = null;
+  }
 
   const result = input.stallId
     ? await db.from("stalls").update(payload).eq("id", input.stallId).select("id").single()
@@ -1032,216 +1222,13 @@ export async function saveStall(
 export async function deleteStall(actorId: string, stallId: string) {
   const db = requireSupabase();
   const { error } = await db.from("stalls").delete().eq("id", stallId);
-  if (error) throw error;
-  await logActivity(actorId, "deleted", "stall", stallId);
-}
-
-export async function fetchAssignments(): Promise<AdminAssignmentRecord[]> {
-  const db = requireSupabase();
-  const core = await loadCoreMaps();
-  const [leasesResult, applicationsResult] = await Promise.all([
-    db.from("leases").select("id, vendor_id, stall_id, start_date, end_date, status, created_by").order("start_date", { ascending: false }),
-    db.from("applications").select("id, vendor_id, preferred_stall_id, status"),
-  ]);
-
-  if (leasesResult.error) throw leasesResult.error;
-  if (applicationsResult.error) throw applicationsResult.error;
-
-  const applications = applicationsResult.data ?? [];
-
-  return (leasesResult.data ?? []).map((item) => {
-    const vendor = core.vendorById.get(item.vendor_id);
-    const profile = vendor ? core.profileById.get(vendor.profile_id) : null;
-    const creator = item.created_by ? core.profileById.get(item.created_by) : null;
-    const relatedApplication = applications.find(
-      (application) => application.vendor_id === item.vendor_id && application.preferred_stall_id === item.stall_id,
-    );
-
-    return {
-      leaseId: item.id,
-      vendorId: item.vendor_id,
-      vendorProfileId: vendor?.profile_id ?? "",
-      vendor: vendor?.business_name ?? profile?.full_name ?? "Unknown vendor",
-      stallId: item.stall_id,
-      stall: core.stallById.get(item.stall_id)?.label ?? "Unassigned",
-      startDate: formatDate(item.start_date),
-      endDate: formatDate(item.end_date),
-      status: titleizeStatus(relatedApplication?.status ?? item.status),
-      encodedBy: creator?.full_name ?? "System",
-    };
-  });
-}
-
-export async function createAssignment(
-  actorId: string,
-  input: {
-    applicationId: string;
-    stallId: string;
-    startDate: string;
-    endDate: string;
-    monthlyRate: number;
-  },
-) {
-  const db = requireSupabase();
-  const { data: application, error: applicationError } = await db
-    .from("applications")
-    .select("id, vendor_id")
-    .eq("id", input.applicationId)
-    .single();
-
-  if (applicationError) throw applicationError;
-
-  const { data: lease, error: leaseError } = await db
-    .from("leases")
-    .insert({
-      vendor_id: application.vendor_id,
-      stall_id: input.stallId,
-      start_date: input.startDate,
-      end_date: input.endDate,
-      monthly_rate: input.monthlyRate,
-      status: "active",
-      renewal_status: "not_due",
-      created_by: actorId,
-    })
-    .select("id")
-    .single();
-
-  if (leaseError) throw leaseError;
-
-  const { error: applicationUpdateError } = await db
-    .from("applications")
-    .update({
-      status: "assigned",
-      preferred_stall_id: input.stallId,
-      reviewed_by: actorId,
-      reviewed_at: new Date().toISOString(),
-    })
-    .eq("id", input.applicationId);
-
-  if (applicationUpdateError) throw applicationUpdateError;
-
-  const { error: stallError } = await db
-    .from("stalls")
-    .update({ status: "occupied" })
-    .eq("id", input.stallId);
-
-  if (stallError) throw stallError;
-
-  const { data: vendor, error: vendorError } = await db
-    .from("vendors")
-    .select("profile_id")
-    .eq("id", application.vendor_id)
-    .single();
-
-  if (vendorError) throw vendorError;
-
-  await notifyUser(
-    vendor.profile_id,
-    "Stall assigned",
-    "Your application has been assigned to a market stall.",
-    "assigned",
-    "/vendor/stall",
-  );
-
-  await logActivity(actorId, "assigned", "lease", lease.id, {
-    applicationId: input.applicationId,
-    stallId: input.stallId,
-  });
-}
-
-export async function fetchLeases(): Promise<{
-  summary: [string, string][];
-  rows: AdminLeaseRecord[];
-}> {
-  const db = requireSupabase();
-  const core = await loadCoreMaps();
-  const { data, error } = await db
-    .from("leases")
-    .select("id, vendor_id, stall_id, monthly_rate, renewal_status, end_date, status")
-    .order("end_date", { ascending: true });
-
-  if (error) throw error;
-
-  const rows = (data ?? []).map((item) => {
-    const vendor = core.vendorById.get(item.vendor_id);
-    const profile = vendor ? core.profileById.get(vendor.profile_id) : null;
-    return {
-      id: item.id,
-      vendorId: item.vendor_id,
-      vendorProfileId: vendor?.profile_id ?? "",
-      vendor: vendor?.business_name ?? profile?.full_name ?? "Unknown vendor",
-      stallId: item.stall_id,
-      stall: core.stallById.get(item.stall_id)?.label ?? "Unassigned",
-      monthlyRate: Number(item.monthly_rate ?? 0),
-      renewalStatus: titleizeStatus(item.renewal_status),
-      leaseEnd: formatDate(item.end_date),
-      leaseEndIso: item.end_date,
-      status: titleizeStatus(item.status),
-    };
-  });
-
-  return {
-    summary: [
-      ["Active leases", `${rows.filter((item) => item.status === "Active").length}`],
-      ["Expiring soon", `${rows.filter((item) => item.status === "Active").length}`],
-      ["Renewal reminders", `${rows.filter((item) => item.renewalStatus === "In Progress").length}`],
-    ],
-    rows,
-  };
-}
-
-export async function updateLease(
-  actorId: string,
-  input: {
-    leaseId: string;
-    endDate: string;
-    monthlyRate: number;
-    status: string;
-    renewalStatus: string;
-  },
-) {
-  const db = requireSupabase();
-  const nextStatus = input.status.toLowerCase().replace(/\s+/g, "_");
-  const nextRenewalStatus = input.renewalStatus.toLowerCase().replace(/\s+/g, "_");
-  const { data: lease, error: leaseError } = await db
-    .from("leases")
-    .update({
-      end_date: input.endDate,
-      monthly_rate: input.monthlyRate,
-      status: nextStatus,
-      renewal_status: nextRenewalStatus,
-    })
-    .eq("id", input.leaseId)
-    .select("stall_id, vendor_id")
-    .single();
-
-  if (leaseError) throw leaseError;
-
-  if (nextStatus === "terminated" || nextStatus === "expired") {
-    const { error: stallError } = await db.from("stalls").update({ status: "available" }).eq("id", lease.stall_id);
-    if (stallError) throw stallError;
+  if (error) {
+    if (error.code === "23503") {
+      throw new Error("This stall is linked to existing records and cannot be deleted. Mark it inactive instead.");
+    }
+    throw error;
   }
-
-  const { data: vendor, error: vendorError } = await db
-    .from("vendors")
-    .select("profile_id")
-    .eq("id", lease.vendor_id)
-    .single();
-
-  if (vendorError) throw vendorError;
-
-  await notifyUser(
-    vendor.profile_id,
-    "Lease updated",
-    `Your lease status is now ${titleizeStatus(nextStatus)}.`,
-    nextStatus,
-    "/vendor/stall",
-  );
-
-  await logActivity(actorId, "updated", "lease", input.leaseId, {
-    status: nextStatus,
-    renewalStatus: nextRenewalStatus,
-  });
+  await logActivity(actorId, "deleted", "stall", stallId);
 }
 
 export async function fetchBillings(): Promise<{
@@ -1250,31 +1237,44 @@ export async function fetchBillings(): Promise<{
 }> {
   const db = requireSupabase();
   const core = await loadCoreMaps();
-  const { data, error } = await db
+  let result = await db
     .from("billings")
-    .select("id, lease_id, billing_month, amount_due, due_date, amount_paid, status, penalties, notes")
+    .select("id, vendor_id, billing_month, base_amount, amount_due, due_date, amount_paid, status, penalties, notes")
     .order("billing_month", { ascending: false });
 
-  if (error) throw error;
+  // Older installations stored only the final amount_due. Reports should
+  // remain available until the base_amount migration has been applied.
+  if (result.error?.code === "42703") {
+    result = await db
+      .from("billings")
+      .select("id, vendor_id, billing_month, amount_due, due_date, amount_paid, status, penalties, notes")
+      .order("billing_month", { ascending: false }) as typeof result;
+  }
 
-  const { data: leases, error: leasesError } = await db.from("leases").select("id, vendor_id, stall_id");
-  if (leasesError) throw leasesError;
-  const leaseById = new Map((leases ?? []).map((item) => [item.id, item]));
+  if (result.error) throw result.error;
+  const data = result.data;
+
+  const stallByVendorId = new Map(
+    core.stalls.filter((stall) => stall.vendor_id).map((stall) => [stall.vendor_id!, stall.id]),
+  );
 
   const rows = (data ?? []).map((item) => {
-    const lease = leaseById.get(item.lease_id);
-    const vendor = lease ? core.vendorById.get(lease.vendor_id) : null;
+    const vendor = item.vendor_id ? core.vendorById.get(item.vendor_id) : null;
     const profile = vendor ? core.profileById.get(vendor.profile_id) : null;
+    const stallId = item.vendor_id ? stallByVendorId.get(item.vendor_id) : undefined;
+    const stall = stallId ? core.stallById.get(stallId)?.label ?? "-" : "-";
 
     return {
       id: item.id,
-      leaseId: item.lease_id,
-      vendorId: lease?.vendor_id ?? "",
+      vendorId: item.vendor_id ?? "",
       vendorProfileId: vendor?.profile_id ?? "",
-      vendor: vendor?.business_name ?? profile?.full_name ?? "Unknown vendor",
-      stall: lease?.stall_id ? core.stallById.get(lease.stall_id)?.label ?? "-" : "-",
+      vendor: profile?.full_name
+        ? `${profile.full_name}${vendor?.business_name ? ` (${vendor.business_name})` : ""}`
+        : vendor?.business_name ?? "Unknown vendor",
+      stall,
       billingMonth: formatDate(item.billing_month),
       billingMonthIso: item.billing_month,
+      baseAmount: Number(item.base_amount ?? Math.max(Number(item.amount_due ?? 0) - Number(item.penalties ?? 0), 0)),
       amountDue: Number(item.amount_due ?? 0),
       dueDate: formatDate(item.due_date),
       dueDateIso: item.due_date,
@@ -1300,11 +1300,9 @@ export async function fetchBillings(): Promise<{
 export async function createBilling(
   actorId: string,
   input: {
-    leaseId: string;
+    vendorId: string;
     billingMonth: string;
-    amountDue: number;
     dueDate: string;
-    penalties: number;
     notes: string;
   },
 ) {
@@ -1312,11 +1310,10 @@ export async function createBilling(
   const { data, error } = await db
     .from("billings")
     .insert({
-      lease_id: input.leaseId,
+      vendor_id: input.vendorId,
       billing_month: input.billingMonth,
-      amount_due: input.amountDue,
+      base_amount: (await fetchVendorLeaseRates())[input.vendorId] ?? 0,
       due_date: input.dueDate,
-      penalties: input.penalties,
       notes: input.notes,
       status: "unpaid",
     })
@@ -1332,9 +1329,7 @@ export async function updateBilling(
   input: {
     billingId: string;
     billingMonth: string;
-    amountDue: number;
     dueDate: string;
-    penalties: number;
     notes: string;
   },
 ) {
@@ -1343,9 +1338,7 @@ export async function updateBilling(
     .from("billings")
     .update({
       billing_month: input.billingMonth,
-      amount_due: input.amountDue,
       due_date: input.dueDate,
-      penalties: input.penalties,
       notes: input.notes,
     })
     .eq("id", input.billingId);
@@ -1360,14 +1353,24 @@ export async function fetchPayments(): Promise<{
 }> {
   const db = requireSupabase();
   const core = await loadCoreMaps();
-  const { data, error } = await db
+  let result = await db
     .from("payments")
-    .select("id, billing_id, vendor_id, amount, payment_date, payment_method, receipt_number, recorded_by, notes")
+    .select("id, billing_id, vendor_id, amount, payment_date, payment_method, receipt_number, internal_reference, verification_status, proof_path, payment_group_id, recorded_by, notes")
     .order("payment_date", { ascending: false });
 
-  if (error) throw error;
+  // Keep reports usable while an older database is being upgraded. These
+  // columns were added by the billing/payment enhancement migration.
+  if (result.error?.code === "42703") {
+    result = await db
+      .from("payments")
+      .select("id, billing_id, vendor_id, amount, payment_date, payment_method, receipt_number, recorded_by, notes")
+      .order("payment_date", { ascending: false }) as typeof result;
+  }
 
-  const rows = (data ?? []).map((item) => {
+  if (result.error) throw result.error;
+  const data = result.data;
+
+  const rows = await Promise.all((data ?? []).map(async (item) => {
     const vendor = core.vendorById.get(item.vendor_id);
     const profile = vendor ? core.profileById.get(vendor.profile_id) : null;
     const recorder = item.recorded_by ? core.profileById.get(item.recorded_by) : null;
@@ -1376,20 +1379,29 @@ export async function fetchPayments(): Promise<{
       billingId: item.billing_id,
       vendorId: item.vendor_id,
       vendorProfileId: vendor?.profile_id ?? "",
-      vendor: vendor?.business_name ?? profile?.full_name ?? "Unknown vendor",
+      vendor: profile?.full_name
+        ? `${profile.full_name}${vendor?.business_name ? ` (${vendor.business_name})` : ""}`
+        : vendor?.business_name ?? "Unknown vendor",
       amount: Number(item.amount ?? 0),
       paymentDate: formatDate(item.payment_date),
       paymentDateIso: item.payment_date,
       method: item.payment_method,
       receipt: item.receipt_number ?? "-",
+      internalReference: item.internal_reference ?? item.receipt_number ?? `PAY-${item.id.slice(0, 8).toUpperCase()}`,
+      verificationStatus: titleizeStatus(item.verification_status ?? "verified"),
+      proofPath: item.proof_path ?? null,
+      proofUrl: item.proof_path
+        ? (await db.storage.from("payment-proofs").createSignedUrl(item.proof_path, 300)).data?.signedUrl ?? null
+        : null,
+      paymentGroupId: item.payment_group_id ?? item.id,
       recordedBy: recorder?.full_name ?? "Vendor Portal",
       notes: item.notes ?? "",
     };
-  });
+  }));
 
   return {
     summary: [
-      ["Verified entries", `${rows.length}`],
+      ["Verified entries", `${rows.filter((item) => item.verificationStatus === "Verified").length}`],
       ["Cash", `${rows.filter((item) => item.method.toLowerCase() === "cash").length}`],
       ["Digital", `${rows.filter((item) => item.method.toLowerCase() !== "cash").length}`],
     ],
@@ -1411,25 +1423,19 @@ export async function createPayment(
   const db = requireSupabase();
   const { data: billing, error: billingError } = await db
     .from("billings")
-    .select("id, lease_id")
+    .select("id, vendor_id")
     .eq("id", input.billingId)
     .single();
 
   if (billingError) throw billingError;
-
-  const { data: lease, error: leaseError } = await db
-    .from("leases")
-    .select("vendor_id")
-    .eq("id", billing.lease_id)
-    .single();
-
-  if (leaseError) throw leaseError;
+  if (!billing) throw new Error("Billing record not found.");
+  if (!billing.vendor_id) throw new Error("Billing record has no associated vendor.");
 
   const { data, error } = await db
     .from("payments")
     .insert({
       billing_id: input.billingId,
-      vendor_id: lease.vendor_id,
+      vendor_id: billing.vendor_id,
       amount: input.amount,
       payment_date: input.paymentDate,
       payment_method: input.method,
@@ -1437,32 +1443,39 @@ export async function createPayment(
       recorded_by: actorId,
       notes: input.notes,
       submitted_by_vendor: false,
+      verification_status: "verified",
+      verified_by: actorId,
+      verified_at: new Date().toISOString(),
     })
     .select("id")
     .single();
 
   if (error) throw error;
 
-  const { data: vendor, error: vendorError } = await db
-    .from("vendors")
-    .select("profile_id")
-    .eq("id", lease.vendor_id)
-    .single();
-
-  if (vendorError) throw vendorError;
-
-  await notifyUser(
-    vendor.profile_id,
-    "Payment recorded",
-    `A payment of ${formatCurrency(input.amount)} was posted to your account.`,
-    "paid",
-    "/vendor/billing",
-  );
-
   await logActivity(actorId, "recorded", "payment", data.id, {
     billingId: input.billingId,
     amount: input.amount,
   });
+}
+
+export async function reviewPayment(
+  actorId: string,
+  paymentGroupId: string,
+  status: "verified" | "rejected",
+  rejectionReason = "",
+) {
+  const db = requireSupabase();
+  const { error } = await db
+    .from("payments")
+    .update({
+      verification_status: status,
+      verified_by: status === "verified" ? actorId : null,
+      verified_at: status === "verified" ? new Date().toISOString() : null,
+      rejection_reason: status === "rejected" ? rejectionReason || "Rejected by finance" : null,
+    })
+    .eq("payment_group_id", paymentGroupId);
+  if (error) throw error;
+  await logActivity(actorId, status, "payment_group", paymentGroupId, { rejectionReason });
 }
 
 export async function fetchViolations(): Promise<{
@@ -1692,6 +1705,8 @@ export async function fetchSettings(): Promise<AdminSettingsSnapshot> {
   const settingsMap = new Map((settingsResult.data ?? []).map((item) => [item.key, item.value as Record<string, unknown>]));
   const billingSettings = settingsMap.get("billing_schedule") ?? {};
   const notificationTemplates = settingsMap.get("notification_templates") ?? {};
+  const paymentSettings = settingsMap.get("payment_methods") ?? {};
+  const pickupSettings = settingsMap.get("pickup_information") ?? {};
 
   return {
     documentRequirements: (requirementsResult.data ?? []).map((item) => ({
@@ -1712,6 +1727,17 @@ export async function fetchSettings(): Promise<AdminSettingsSnapshot> {
       approval: String(notificationTemplates.approval ?? "Your application has been approved."),
       rejection: String(notificationTemplates.rejection ?? "Your application requires attention."),
       overdue: String(notificationTemplates.overdue ?? "Your billing account has passed the due date."),
+    },
+    paymentMethods: Array.isArray(paymentSettings.methods)
+      ? paymentSettings.methods.map(String)
+      : ["Cash", "GCash"],
+    gcashPayment: toGcashPayment(settingsMap.get("gcash_payment")),
+    pickupInformation: {
+      enabled: Boolean(pickupSettings.enabled ?? false),
+      schedule: String(pickupSettings.schedule ?? ""),
+      location: String(pickupSettings.location ?? ""),
+      contact: String(pickupSettings.contact ?? ""),
+      instructions: String(pickupSettings.instructions ?? ""),
     },
   };
 }
@@ -1747,6 +1773,7 @@ export async function saveSystemSetting(
   actorId: string,
   key: string,
   value: Record<string, unknown>,
+  logMetadata: Record<string, unknown> = value,
 ) {
   const db = requireSupabase();
   const { error } = await db
@@ -1754,69 +1781,61 @@ export async function saveSystemSetting(
     .upsert({ key, value, updated_by: actorId, updated_at: new Date().toISOString() });
 
   if (error) throw error;
-  await logActivity(actorId, "updated", "system_setting", key, value);
+  await logActivity(actorId, "updated", "system_setting", key, logMetadata);
 }
 
 export async function fetchReports(filters: ReportFiltersInput): Promise<AdminReportsSnapshot> {
-  const [billings, leases, stalls] = await Promise.all([fetchBillings(), fetchLeases(), fetchStalls()]);
-
-  const filteredBillings = billings.rows.filter((item) => {
-    const inStatus = filters.paymentStatus === "Any status" || item.status === filters.paymentStatus;
-    return inStatus;
+  const [payments, billings, stalls] = await Promise.all([fetchPayments(), fetchBillings(), fetchStalls()]);
+  const billingById = new Map(billings.rows.map((item) => [item.id, item]));
+  const stallByVendor = new Map(stalls.rows.filter((item) => item.currentVendorId).map((item) => [item.currentVendorId!, item]));
+  const nameNeedle = filters.vendorName.trim().toLowerCase();
+  const filteredPayments = payments.rows.filter((item) => {
+    const date = new Date(`${item.paymentDateIso}T00:00:00`);
+    const stall = stallByVendor.get(item.vendorId);
+    return (filters.month === "All months" || date.getMonth() + 1 === Number(filters.month))
+      && (filters.year === "All years" || date.getFullYear() === Number(filters.year))
+      && (filters.section === "All blocks" || stall?.section === filters.section)
+      && (!filters.stallNumber.trim() || stall?.stallNumber.toLowerCase().includes(filters.stallNumber.trim().toLowerCase()))
+      && (!nameNeedle || item.vendor.toLowerCase().includes(nameNeedle))
+      && (filters.paymentStatus === "Any status" || item.verificationStatus === filters.paymentStatus);
   });
-
-  const filteredStalls = stalls.rows.filter((item) => {
-    return filters.section === "All sections" || item.section === filters.section;
-  });
-
-  const expiringLeases = leases.rows.filter((item) => {
-    return item.status === "Active";
-  });
+  const verifiedTotal = filteredPayments
+    .filter((item) => item.verificationStatus === "Verified")
+    .reduce((sum, item) => sum + item.amount, 0);
 
   return {
     summary: [
       {
-        label: "Occupancy Report",
-        value: `${filteredStalls.filter((item) => item.status === "Occupied").length}/${filteredStalls.length || 0}`,
+        label: "Verified collections",
+        value: formatCurrency(verifiedTotal),
+        note: `${filteredPayments.filter((item) => item.verificationStatus === "Verified").length} verified entries`,
+      },
+      {
+        label: "Pending review",
+        value: `${filteredPayments.filter((item) => item.verificationStatus === "Pending").length}`,
+        note: "Vendor submissions awaiting finance review",
+      },
+      {
+        label: "Payment records",
+        value: `${filteredPayments.length}`,
         note: `Filtered by ${filters.section}`,
       },
-      {
-        label: "Overdue Balances",
-        value: formatCurrency(
-          filteredBillings
-            .filter((item) => item.status === "Overdue")
-            .reduce((sum, item) => sum + Math.max(item.amountDue - item.amountPaid, 0), 0),
-        ),
-        note: `Filtered by ${filters.paymentStatus}`,
-      },
-      {
-        label: "Expiring Contracts",
-        value: `${expiringLeases.length}`,
-        note: `As of ${formatDate(todayIso())}`,
-      },
     ],
-    rows: [
-      {
-        report: "Stall Occupancy",
-        filter_scope: filters.section,
-        generated_at: formatDateTime(new Date().toISOString()),
-        coverage: `${filteredStalls.length} stalls`,
-        status: "Ready",
-      },
-      {
-        report: "Payment Collection",
-        filter_scope: filters.paymentStatus,
-        generated_at: formatDateTime(new Date().toISOString()),
-        coverage: `${filteredBillings.length} billing rows`,
-        status: "Ready",
-      },
-      {
-        report: "Lease Expiry",
-        filter_scope: `${filters.dateFrom} to ${filters.dateTo}`,
-        generated_at: formatDateTime(new Date().toISOString()),
-        coverage: `${expiringLeases.length} leases`,
-        status: "Ready",
-      },
-    ],
+    rows: filteredPayments.map((item) => {
+      const billing = billingById.get(item.billingId);
+      const stall = stallByVendor.get(item.vendorId);
+      return {
+        payment_reference: item.internalReference,
+        payment_date: item.paymentDate,
+        billing_month: billing?.billingMonth ?? "-",
+        vendor: item.vendor,
+        block: stall?.section ?? "-",
+        stall: stall?.stallNumber ?? "-",
+        amount: formatCurrency(item.amount),
+        method: item.method,
+        external_reference: item.receipt,
+        verification_status: item.verificationStatus,
+      };
+    }),
   };
 }
